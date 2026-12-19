@@ -191,3 +191,48 @@ new MutationObserver(scheduleContentBoundsUpdate).observe(document.body, {
   subtree: true,
   attributeFilter: ['style', 'class'],
 })
+
+// --- Dropping files from apps that only provide paths ------------------------
+// Real file drags work through Webamp (dataTransfer.files). Some apps, like
+// mormiCommander by default, drag only text: file:// URLs (text/uri-list) and/or
+// paths (text/plain). Handle those too.
+
+const AUDIO_OR_SKIN = /\.(mp3|flac|ogg|oga|opus|wav|m4a|aac|mp4|wsz|zip|eqf)$/i
+
+function droppedPaths(dt: DataTransfer): string[] {
+  const fromUris = dt.getData('text/uri-list')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('file:'))
+  const fromText = dt.getData('text/plain')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('file:') || l.startsWith('/') || /^[A-Za-z]:[\\/]/.test(l))
+  // Some browsers/webviews only export the first URL, so take whichever list is longer
+  const list = fromText.length > fromUris.length ? fromText : fromUris
+  return list.filter((l) => AUDIO_OR_SKIN.test(l))
+}
+
+document.addEventListener('drop', async (e) => {
+  const dt = e.dataTransfer
+  if (!dt || dt.files.length > 0) return // real files: Webamp handles them
+  const paths = droppedPaths(dt)
+  if (paths.length === 0) return
+  e.preventDefault()
+  e.stopPropagation()
+
+  for (const p of paths) {
+    try {
+      const { name, data } = await window.readDroppedFile(p)
+      webamp.appendTracks([{ blob: new Blob([data as unknown as BlobPart]), defaultName: name.replace(/\.[^.]+$/, '') }])
+    } catch (err) {
+      console.error('Could not load dropped file', p, err)
+    }
+  }
+}, true)
+
+// Let the drop happen anywhere in the player even if a source only offers text
+document.addEventListener('dragover', (e) => {
+  if (e.dataTransfer && e.dataTransfer.dropEffect !== 'copy') e.dataTransfer.dropEffect = 'copy'
+  e.preventDefault()
+}, true)

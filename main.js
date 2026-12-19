@@ -1,3 +1,4 @@
+const fs = require("fs");
 const path = require("path");
 const url = require("url");
 
@@ -64,6 +65,18 @@ function createWindow() {
     if (!mainWindow.isVisible()) {
       mainWindow.show();
     }
+  });
+
+  // Fallback for drag sources that only provide paths / file:// URLs as text
+  // (e.g. mormiCommander's default HTML drag) instead of real files.
+  const DROPPABLE = /\.(mp3|flac|ogg|oga|opus|wav|m4a|aac|mp4|wsz|zip|eqf)$/i;
+  ipcMain.handle("readDroppedFile", async (_, pathOrUrl) => {
+    const text = String(pathOrUrl).trim();
+    const filePath = text.startsWith("file:") ? url.fileURLToPath(text) : text;
+    if (!path.isAbsolute(filePath) || !DROPPABLE.test(filePath)) {
+      throw new Error("Not a supported audio or skin file: " + filePath);
+    }
+    return { name: path.basename(filePath), data: await fs.promises.readFile(filePath) };
   });
 
   ipcMain.on("minimize", () => mainWindow.minimize());

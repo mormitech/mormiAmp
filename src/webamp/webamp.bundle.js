@@ -10121,8 +10121,8 @@ exports.default = typeof _symbol2.default === "function" && _typeof(_iterator2.d
 function supress(e) {
   e.stopPropagation();
   e.preventDefault();
-  e.dataTransfer.dropEffect = "link";
-  e.dataTransfer.effectAllowed = "link";
+  // mormiAmp: "copy" instead of "link", drag sources such as mormiCommander only offer copy/all
+  e.dataTransfer.dropEffect = "copy";
 }
 
 const DropTarget = props => {

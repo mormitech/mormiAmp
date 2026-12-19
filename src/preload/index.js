@@ -16,6 +16,10 @@ contextBridge.exposeInMainWorld("closeElectronWindow", function () {
   ipcRenderer.send("close");
 });
 
+contextBridge.exposeInMainWorld("readDroppedFile", function (pathOrUrl) {
+  return ipcRenderer.invoke("readDroppedFile", pathOrUrl);
+});
+
 contextBridge.exposeInMainWorld("setContentBounds", function (rect) {
   return ipcRenderer.invoke("setContentBounds", rect);
 });
