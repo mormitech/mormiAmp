@@ -22,7 +22,7 @@ describe('packageName', () => {
   it('matches artifactName for each platform', () => {
     expect(core.packageName('darwin', 'arm64', 'v0.5.0')).toBe('mormiAmp-0.5.0-mac-arm64.zip')
     expect(core.packageName('win32', 'x64', '0.5.0')).toBe('mormiAmp-0.5.0-win-x64.exe')
-    expect(core.packageName('linux', 'x64', '0.5.0', true)).toBe('mormiAmp-0.5.0-linux-x64.AppImage')
+    expect(core.packageName('linux', 'x64', '0.5.0', true)).toBe('mormiAmp-0.5.0-linux-x86_64.AppImage')
     expect(core.packageName('linux', 'x64', '0.5.0', false)).toBeNull()
   })
 })

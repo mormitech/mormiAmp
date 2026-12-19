@@ -76,7 +76,11 @@ function packageName(platform, arch, version, linuxAppImage) {
   const v = String(version).replace(/^v/, '')
   if (platform === 'darwin') return `mormiAmp-${v}-mac-${arch}.zip`
   if (platform === 'win32') return `mormiAmp-${v}-win-${arch}.exe`
-  if (platform === 'linux' && linuxAppImage) return `mormiAmp-${v}-linux-${arch}.AppImage`
+  if (platform === 'linux' && linuxAppImage) {
+    // electron-builder names AppImages after the machine architecture
+    const machine = { x64: 'x86_64', arm64: 'arm64', ia32: 'i386', armv7l: 'armv7l' }[arch] || arch
+    return `mormiAmp-${v}-linux-${machine}.AppImage`
+  }
   return null
 }
 
