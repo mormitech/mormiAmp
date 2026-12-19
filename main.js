@@ -1,7 +1,7 @@
 const path = require("path");
 const url = require("url");
 
-const checkForUpdatesAndNotify = require("./src/node/updates.js");
+const { setupUpdateUi } = require("./src/node/updater-ui.js");
 const createFileProtocolHandler = require("./src/node/protocol.js");
 
 const {
@@ -19,6 +19,7 @@ const {
 let mainWindow;
 
 function createWindow() {
+  setupUpdateUi(() => mainWindow);
   protocol.handle("file", createFileProtocolHandler());
 
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
@@ -74,7 +75,6 @@ function createWindow() {
     if (!app.isPackaged) {
       mainWindow.webContents.openDevTools({ mode: "detach" });
     }
-    checkForUpdatesAndNotify();
   });
 
   mainWindow.on("closed", function () {

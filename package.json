@@ -1,7 +1,7 @@
 {
   "name": "webamp-desktop",
   "version": "0.4.0",
-  "description": "Desktop version of Winamp 2.9 reimplementation in HTML5 and JS",
+  "description": "Winamp 2.9 reimplementation (Webamp) as a desktop app for macOS, Windows and Linux",
   "main": "main.js",
   "scripts": {
     "start": "npm run build && electron .",
@@ -20,9 +20,6 @@
   "author": "Jakub Duras <jakub@duras.me>",
   "license": "MIT",
   "dependencies": {
-    "electron-log": "^5.4.4",
-    "electron-updater": "^6.8.11",
-    "html-to-text": "^10.0.1",
     "mime-types": "^3.0.2"
   },
   "devDependencies": {
@@ -41,9 +38,9 @@
     "Chrome 118"
   ],
   "build": {
-    "appId": "me.duras.webamp-desktop",
-    "productName": "Webamp desktop",
-    "copyright": "Copyright \u00a9 2018 Jakub \u010eura\u0161",
+    "appId": "com.mormitech.mormiamp",
+    "productName": "mormiAmp",
+    "copyright": "Copyright © 2018 Jakub Ďuraš, 2026 Mormitech",
     "files": [
       "!.*${/*}",
       "!src/*.*",
@@ -69,12 +66,7 @@
       ],
       "category": "AudioVideo"
     },
-    "publish": {
-      "provider": "github",
-      "owner": "mormitech",
-      "repo": "mormiAmp",
-      "releaseType": "draft"
-    }
+    "artifactName": "mormiAmp-${version}-${os}-${arch}.${ext}"
   },
   "jest": {
     "transform": {
