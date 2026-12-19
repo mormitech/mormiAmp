@@ -22,6 +22,8 @@ use winit::{
 
 use draw::{Canvas, Kind, TITLE_HEIGHT};
 
+mod platform;
+
 type Surf = Surface<Arc<Window>, Arc<Window>>;
 
 struct Win {
@@ -62,7 +64,11 @@ impl App {
             .with_position(LogicalPosition::new(x, y))
             .with_decorations(false)
             .with_resizable(false);
+        // Only the main window is a "real" application window; the others are
+        // auxiliary and must not show up separately in the window switcher.
+        let attrs = platform::auxiliary_attributes(attrs, kind, self.wins.first().map(|w| &*w.window));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        platform::after_create(&window, kind);
 
         if self.context.is_none() {
             self.context = Some(Context::new(window.clone()).expect("softbuffer context"));
