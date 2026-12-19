@@ -1,18 +1,41 @@
-# mormiAmp native layout spike
+# mormiAmp (native)
 
-Three borderless Winamp windows (main, equalizer, playlist) drawn from a real
-classic skin (`assets/base-2.91.wsz`, loaded at runtime so any `.wsz` can be
-swapped in later). No player, no menus: this is about the windows.
+A Winamp-style player written in Rust, replacing the Electron version. It runs on macOS, Windows and Linux.
 
+- **Skins**: classic `.wsz` skins (drop one on a window, or right-click → Load skin file). Seven skins ship inside the app.
+- **Windows**: main, equalizer and playlist are separate borderless windows that dock and snap to each other. `Ctrl+D` doubles the main window. The layout is remembered.
+- **Audio**: MP3, FLAC, OGG/Vorbis, WAV, AAC/M4A and more (symphonia + cpal). 10-band equalizer (low shelf, 8 peaking, high shelf, like webamp), preamp, volume, balance, spectrum analyzer and oscilloscope.
+- **Playlist**: add files or folders (button, drag and drop, command line), select, remove, crop, sort, reverse, randomize, M3U load/save, double-click to play, remembered between runs.
+- **File info**: double-click the main window's title bar (or MISC → file info) to edit ID3/Vorbis/MP4 tags.
+
+Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/webamp) follows it: the visualizer (its FFT, fall-off and peaks), EQ filters and presets, balance snapping, the equalizer graph spline, the marquee, snap distance and key bindings.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `Z` `X` `C` `V` `B` | previous, play, pause, stop, next |
+| `←` `→` | seek 5 seconds |
+| `↑` `↓` | volume |
+| `R` `S` | repeat, shuffle |
+| `L` | open files |
+| `Del` | remove selected from the playlist |
+| `Ctrl+A` / `Ctrl+R` | select all / reverse the list |
+| `Ctrl+D` | double size |
+| `Ctrl+T` | elapsed / remaining time |
+| `Alt+G` `Alt+E` | equalizer, playlist |
+| `Alt+3` | file info |
+
+Right-click any window for the full menu. `Cmd` works like `Ctrl` on macOS.
+
+## Build
+
+```bash
+cd rust
+cargo run --release -- song.mp3          # or: cargo build --release
+./packaging/macos-app.sh                 # macOS: wraps the binary in mormiAmp.app
 ```
-cargo run --release
-```
 
-- Drag a window by its title bar. Windows snap to each other and to the screen
-  edge, and stay docked. Main drags everything docked to it; a sub window drags
-  itself and what hangs off it.
-- Buttons and sliders show their pressed state. `EQ` / `PL` and `[x]` show and
-  hide the sub windows, `[x]` on main quits.
-- `Ctrl+D` doubles the main window (docked neighbours move out of the way).
-- The layout (main position, double size, sub window positions relative to main,
-  which are visible) is saved to `layout.txt` in the app's config folder.
+Linux needs the ALSA headers (`libasound2-dev`).
+
+Settings live in `~/Library/Application Support/mormiAmp` (macOS), `%APPDATA%\mormiAmp` (Windows) or `~/.config/mormiAmp` (Linux).

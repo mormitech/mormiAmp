@@ -1,20 +1,64 @@
 //! Draws the three windows from the skin's sprite sheets.
 
 use crate::{
+    player::{Player, Status},
     skin::{Sheet, Skin},
-    ui::{Btn, Kind, State, Touch, Slider},
+    ui::{Btn, Kind, Menu, Slider, State, Touch},
+    vis::{Mode, HEIGHT, WIDTH},
 };
+
+/// Everything a window needs to draw itself
+pub struct View<'a> {
+    pub st: &'a State,
+    pub p: &'a Player,
+    pub touch: &'a Touch,
+    pub active: bool,
+    /// open playlist menu and the highlighted item
+    pub menu: Option<(Menu, Option<usize>)>,
+    /// marquee scroll offset in skin pixels
+    pub marquee: i32,
+    pub font: Option<&'a std::cell::RefCell<crate::font::Font>>,
+}
+
+/// Visible playlist rows
+pub const ROWS: usize = 19;
 
 pub struct Canvas<'a> {
     buf: &'a mut [u32],
-    w: i32,
-    h: i32,
+    pub w: i32,
+    pub h: i32,
     /// device pixels per skin pixel
     zoom: f64,
+    /// horizontal clip in device pixels
+    clip: (i32, i32),
+}
+
+/// The skin font has no accents: fall back to the base letter
+fn fold(ch: char) -> char {
+    match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'ą' | 'ă' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' | 'ę' | 'ě' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ő' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ő' | 'Ø' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'ű' | 'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ű' => 'u',
+        'ç' | 'č' | 'ć' | 'Ç' | 'Č' | 'Ć' => 'c',
+        'ñ' | 'ń' | 'ň' | 'Ñ' => 'n',
+        'ý' | 'ÿ' | 'Ý' => 'y',
+        'ß' | 'š' | 'ś' | 'Š' => 's',
+        'ž' | 'ź' | 'ż' | 'Ž' => 'z',
+        'ř' | 'Ř' => 'r',
+        'ł' | 'Ł' => 'l',
+        'đ' | 'ď' | 'Đ' => 'd',
+        'ť' => 't',
+        '“' | '”' => '"',
+        '‘' | '’' => '\'',
+        '–' | '—' => '-',
+        _ => ch,
+    }
 }
 
 fn glyph(ch: char) -> Option<(i32, i32)> {
-    let c = ch.to_ascii_lowercase();
+    let c = fold(ch).to_ascii_lowercase();
     Some(match c {
         'a'..='z' => (c as i32 - 'a' as i32, 0),
         '"' => (26, 0),
@@ -48,10 +92,14 @@ fn glyph(ch: char) -> Option<(i32, i32)> {
 
 impl<'a> Canvas<'a> {
     pub fn new(buf: &'a mut [u32], w: u32, h: u32, zoom: f64) -> Self {
-        Canvas { buf, w: w as i32, h: h as i32, zoom }
+        Canvas { buf, w: w as i32, h: h as i32, zoom, clip: (0, w as i32) }
     }
 
-    fn d(&self, v: i32) -> i32 {
+    pub fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
+    pub fn d(&self, v: i32) -> i32 {
         (v as f64 * self.zoom).round() as i32
     }
 
@@ -63,7 +111,7 @@ impl<'a> Canvas<'a> {
         for py in y0.max(0)..y1.min(self.h) {
             let fy = (((py - y0) as f64 / self.zoom) as i32).min(sh - 1);
             let row = (py * self.w) as usize;
-            for px in x0.max(0)..x1.min(self.w) {
+            for px in x0.max(0).max(self.clip.0)..x1.min(self.w).min(self.clip.1) {
                 let fx = (((px - x0) as f64 / self.zoom) as i32).min(sw - 1);
                 let c = sheet.get(sx + fx, sy + fy);
                 match tint {
@@ -83,7 +131,28 @@ impl<'a> Canvas<'a> {
         self.blit_t(sheet, sx, sy, sw, sh, dx, dy, None);
     }
 
-    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    /// Fill in device pixels, ignoring the zoom
+    pub fn fill_device(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let (x0, x1, y0, y1) = (x.max(0), (x + w).min(self.w), y.max(0), (y + h).min(self.h));
+        for py in y0..y1 {
+            let row = (py * self.w) as usize;
+            if x0 < x1 {
+                self.buf[row + x0 as usize..row + x1 as usize].fill(color);
+            }
+        }
+    }
+
+    pub fn set_clip(&mut self, x0: i32, x1: i32) -> (i32, i32) {
+        let old = self.clip;
+        self.clip = (x0.max(0), x1.min(self.w));
+        old
+    }
+
+    pub fn restore_clip(&mut self, old: (i32, i32)) {
+        self.clip = old;
+    }
+
+    pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         let (x0, x1, y0, y1) = (self.d(x).max(0), self.d(x + w).min(self.w), self.d(y).max(0), self.d(y + h).min(self.h));
         for py in y0..y1 {
             let row = (py * self.w) as usize;
@@ -130,17 +199,98 @@ fn dragging(t: &Touch, s: Slider) -> bool {
     t.slider == Some(s)
 }
 
-pub fn draw(kind: Kind, c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
-    match kind {
-        Kind::Main => main(c, k, st, t, active),
-        Kind::Equalizer => equalizer(c, k, st, t, active),
-        Kind::Playlist => playlist(c, k, t, active),
+impl<'a> Canvas<'a> {
+    /// Anti-aliased text in the system font. Everything is in device pixels;
+    /// `base` is the baseline. Text stops at `max_x`. Returns the pen position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ttf(&mut self, font: &mut crate::font::Font, s: &str, x: f32, base: f32, px: f32, color: u32, max_x: f32) -> f32 {
+        let mut pen = x;
+        for ch in s.chars() {
+            let (m, bmp) = font.glyph(ch, px).clone();
+            if pen + m.advance_width > max_x + 0.5 {
+                break;
+            }
+            let gx = (pen + m.xmin as f32).round() as i32;
+            let gy = (base - m.ymin as f32 - m.height as f32).round() as i32;
+            for row in 0..m.height as i32 {
+                let py = gy + row;
+                if py < 0 || py >= self.h {
+                    continue;
+                }
+                for col in 0..m.width as i32 {
+                    let px_ = gx + col;
+                    if px_ < 0 || px_ >= self.w || px_ < self.clip.0 || px_ >= self.clip.1 {
+                        continue;
+                    }
+                    let a = bmp[(row as usize) * m.width + col as usize] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let idx = (py * self.w + px_) as usize;
+                    let d = self.buf[idx];
+                    let mix = |sh: u32| {
+                        let (c, b) = ((color >> sh) & 0xff, (d >> sh) & 0xff);
+                        (c * a + b * (255 - a)) / 255
+                    };
+                    self.buf[idx] = mix(16) << 16 | mix(8) << 8 | mix(0);
+                }
+            }
+            pen += m.advance_width;
+        }
+        pen
+    }
+
+    /// Text that scrolls inside a window of `w` skin pixels
+    fn marquee(&mut self, skin: &Skin, s: &str, x: i32, y: i32, w: i32, off: i32) {
+        let tw = s.chars().count() as i32 * 5;
+        let saved = self.clip;
+        self.clip = (self.d(x).max(saved.0), self.d(x + w).min(saved.1));
+        if tw <= w {
+            self.text(skin, s, x, y, w, None);
+        } else {
+            let cycle = tw + 25;
+            let o = off % cycle;
+            self.text_at(skin, s, x - o, y, None);
+            self.text_at(skin, s, x - o + cycle, y, None);
+        }
+        self.clip = saved;
+    }
+
+    fn text_at(&mut self, skin: &Skin, s: &str, x: i32, y: i32, tint: Option<u32>) {
+        let mut cx = 0;
+        for ch in s.chars() {
+            if let Some((col, row)) = glyph(ch) {
+                self.blit_t(&skin.text, col * 5, row * 6, 5, 6, x + cx, y, tint);
+            }
+            cx += 5;
+        }
     }
 }
 
-fn main(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
+pub fn draw(kind: Kind, c: &mut Canvas, k: &Skin, v: &View) {
+    match kind {
+        Kind::Main => main(c, k, v),
+        Kind::Equalizer => equalizer(c, k, v),
+        Kind::Playlist => playlist(c, k, v),
+    }
+}
+
+fn clock(c: &mut Canvas, k: &Skin, secs: i64, minus: bool) {
+    let (m, s) = (secs / 60, secs % 60);
+    let d = |n: i64| ((n % 10) * 9) as i32;
+    c.blit(&k.numbers, d(m / 10), 0, 9, 13, 48, 26);
+    c.blit(&k.numbers, d(m), 0, 9, 13, 60, 26);
+    c.blit(&k.numbers, d(s / 10), 0, 9, 13, 78, 26);
+    c.blit(&k.numbers, d(s), 0, 9, 13, 90, 26);
+    if minus {
+        c.fill(44, 32, 5, 1, k.numbers.get(8 * 9 + 4, 6));
+    }
+}
+
+fn main(c: &mut Canvas, k: &Skin, v: &View) {
+    let (st, t, p) = (v.st, v.touch, v.p);
     c.blit(&k.main, 0, 0, 275, 116, 0, 0);
-    c.blit(&k.titlebar, 27, if active { 0 } else { 15 }, 275, 14, 0, 0);
+    c.blit(&k.titlebar, 27, if v.active { 0 } else { 15 }, 275, 14, 0, 0);
     if is_down(t, Btn::Minimize) {
         c.blit(&k.titlebar, 9, 9, 9, 9, 244, 3);
     }
@@ -151,24 +301,78 @@ fn main(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
         c.blit(&k.titlebar, 18, 9, 9, 9, 264, 3);
     }
 
-    // stopped indicator, 00:00
-    c.blit(&k.playpaus, 18, 0, 9, 9, 24, 28);
-    for x in [48, 60, 78, 90] {
-        c.blit(&k.numbers, 0, 0, 9, 13, x, 26);
+    // play state and clock
+    let sx = match p.status {
+        Status::Playing => 0,
+        Status::Paused => 9,
+        Status::Stopped => 18,
+    };
+    c.blit(&k.playpaus, sx, 0, 9, 9, 24, 28);
+    let pos = p.position();
+    if p.status == Status::Stopped {
+        clock(c, k, 0, false);
+    } else if st.remaining {
+        let left = p.duration().map(|d| (d - pos).max(0.0)).unwrap_or(0.0);
+        clock(c, k, left.ceil() as i64, true);
+    } else {
+        clock(c, k, pos as i64, false);
     }
 
-    c.text(k, "1. DJ Mike Llama - Llama Whippin' Intro (0:05)", 111, 24, 154, None);
-    c.text(k, "128", 111, 43, 15, None);
-    c.text(k, "44", 156, 43, 10, None);
-    c.blit(&k.monoster, 0, 0, 29, 12, 239, 41);
-    c.blit(&k.monoster, 29, 12, 27, 12, 212, 41);
+    // title, bitrate, sample rate, channels
+    c.marquee(k, &p.display_title(), 111, 24, 154, v.marquee);
+    let playing = p.status != Status::Stopped;
+    let info = p.info.as_ref().filter(|_| playing);
+    if let Some(m) = info {
+        if m.bitrate > 0 {
+            let b = format!("{:>3}", m.bitrate.min(999));
+            c.text(k, &b, 111, 43, 15, None);
+        }
+        if m.rate > 0 {
+            c.text(k, &format!("{:>2}", (m.rate / 1000).min(99)), 156, 43, 10, None);
+        }
+    }
+    let ch = info.map(|m| m.channels).unwrap_or(0);
+    c.blit(&k.monoster, 29, if ch == 1 { 0 } else { 12 }, 27, 12, 212, 41);
+    c.blit(&k.monoster, 0, if ch >= 2 { 0 } else { 12 }, 29, 12, 239, 41);
+
+    // spectrum / scope (ported from webamp's VisPainter)
+    if playing {
+        let push = crate::vis::push_down(st.doubled);
+        match p.vis.mode {
+            Mode::Bars => {
+                for x in 0..WIDTH {
+                    if x % 4 == 3 {
+                        continue;
+                    }
+                    let h = p.vis.bar[x].min(HEIGHT);
+                    for row in (HEIGHT - h).max(0)..HEIGHT {
+                        let ci = (2 - push + row).clamp(0, 23) as usize;
+                        c.fill(24 + x as i32, 43 + row, 1, 1, k.vis[ci]);
+                    }
+                    let py = HEIGHT - p.vis.peak[x];
+                    if p.vis.peak[x] > 0 && (0..HEIGHT).contains(&py) {
+                        c.fill(24 + x as i32, 43 + py, 1, 1, k.vis[23]);
+                    }
+                }
+            }
+            Mode::Scope => {
+                for x in 0..WIDTH {
+                    let (top, bottom, ci) = p.vis.scope[x];
+                    for y in top..=bottom {
+                        c.fill(24 + x as i32, 43 + y + push, 1, 1, k.vis[18 + ci]);
+                    }
+                }
+            }
+            Mode::Off => {}
+        }
+    }
 
     // volume and balance
-    let frame = (st.volume * 27.0).round() as i32;
+    let frame = ((st.volume * 28.0).round() as i32 - 1).max(0);
     c.blit(&k.volume, 0, frame * 15, 68, 13, 107, 57);
     let tx = 107 + (st.volume * 54.0).round() as i32;
     c.blit(&k.volume, if dragging(t, Slider::Volume) { 0 } else { 15 }, 422, 14, 11, tx, 58);
-    let frame = ((st.balance - 0.5).abs() * 2.0 * 27.0).round() as i32;
+    let frame = ((st.balance - 0.5).abs() * 2.0 * 27.0).floor() as i32;
     c.blit(&k.balance, 9, frame * 15, 38, 13, 177, 57);
     let tx = 177 + (st.balance * 24.0).round() as i32;
     c.blit(&k.balance, if dragging(t, Slider::Balance) { 0 } else { 15 }, 422, 14, 11, tx, 58);
@@ -179,10 +383,12 @@ fn main(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
         c.blit(&k.shufrep, sx, if on { 73 } else { 61 }, 23, 12, x, 58);
     }
 
-    // seek bar
-    c.blit(&k.posbar, 0, 0, 248, 10, 16, 72);
-    let tx = 16 + (st.seek * 219.0).round() as i32;
-    c.blit(&k.posbar, if dragging(t, Slider::Seek) { 278 } else { 248 }, 0, 29, 10, tx, 72);
+    // seek bar (hidden while stopped, like Winamp)
+    if playing {
+        c.blit(&k.posbar, 0, 0, 248, 10, 16, 72);
+        let tx = 16 + (st.seek * 219.0).round() as i32;
+        c.blit(&k.posbar, if dragging(t, Slider::Seek) { 278 } else { 248 }, 0, 29, 10, tx, 72);
+    }
 
     // transport
     for (b, sx, x, w) in [
@@ -203,13 +409,14 @@ fn main(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
         (true, false) => 30,
         (true, true) => 45,
     };
-    c.blit(&k.shufrep, 28, row(st.shuffle, is_down(t, Btn::Shuffle)), 47, 15, 164, 89);
-    c.blit(&k.shufrep, 0, row(st.repeat, is_down(t, Btn::Repeat)), 28, 15, 210, 89);
+    c.blit(&k.shufrep, 28, row(p.shuffle, is_down(t, Btn::Shuffle)), 47, 15, 164, 89);
+    c.blit(&k.shufrep, 0, row(p.repeat, is_down(t, Btn::Repeat)), 28, 15, 210, 89);
 }
 
-fn equalizer(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
+fn equalizer(c: &mut Canvas, k: &Skin, v: &View) {
+    let (st, t) = (v.st, v.touch);
     c.blit(&k.eqmain, 0, 0, 275, 116, 0, 0);
-    c.blit(&k.eqmain, 0, if active { 134 } else { 149 }, 275, 14, 0, 0);
+    c.blit(&k.eqmain, 0, if v.active { 134 } else { 149 }, 275, 14, 0, 0);
     if is_down(t, Btn::Close) {
         c.blit(&k.eqmain, 0, 116, 9, 9, 264, 3);
     }
@@ -228,79 +435,126 @@ fn equalizer(c: &mut Canvas, k: &Skin, st: &State, t: &Touch, active: bool) {
     c.blit(&k.eqmain, 0, 294, 113, 19, 86, 17);
     let pre_y = ((1.0 - st.eq[0]) * 18.0).round() as i32;
     c.blit(&k.eqmain, 0, 314, 113, 1, 86, 17 + pre_y);
-    for xx in 0..113 {
-        let pos = xx as f32 / 112.0 * 9.0;
-        let i = (pos.floor() as usize).min(8);
-        let f = pos - i as f32;
-        let v = st.eq[1 + i] * (1.0 - f) + st.eq[2 + i] * f;
-        let y = ((1.0 - v) * 18.0).round() as i32;
-        let color = k.eqmain.get(115, 294 + y);
-        c.fill(86 + xx, 17 + y, 1, 1, color);
+    // curve: a spline through the ten bands, 12 px apart (webamp's EqGraph)
+    let xs: Vec<f32> = (0..10).map(|i| i as f32 * 12.0).collect();
+    let ys: Vec<f32> = (0..10).map(|i| (1.0 - st.eq[i + 1]) * 18.0).collect();
+    let all = crate::spline::spline(&xs, &ys);
+    let mut last = ys[0].round() as i32;
+    for (x, v) in all.iter().enumerate() {
+        let y = (v.round() as i32).clamp(0, 18);
+        let top = y.min(last);
+        for yy in top..top + 1 + (last - y).abs() {
+            c.fill(86 + 2 + x as i32, 17 + yy, 1, 1, k.eqmain.get(115, 294 + yy.min(18)));
+        }
+        last = y;
     }
 
     // sliders
     for (i, (s, r)) in crate::ui::sliders(Kind::Equalizer).into_iter().enumerate() {
-        let v = st.eq[i];
-        let frame = (v * 27.0).round() as i32;
+        let val = st.eq[i];
+        let frame = (val * 27.0).round() as i32;
         c.blit(&k.eqmain, 13 + (frame % 14) * 15, 164 + (frame / 14) * 65, 14, 63, r.x, r.y);
-        let ty = r.y + ((1.0 - v) * 52.0).round() as i32;
+        let ty = r.y + ((1.0 - val) * 52.0).round() as i32;
         c.blit(&k.eqmain, 0, if dragging(t, s) { 176 } else { 164 }, 11, 11, r.x + 1, ty);
     }
+
 }
 
-fn playlist(c: &mut Canvas, k: &Skin, t: &Touch, active: bool) {
+fn mmss(s: f64) -> String {
+    let s = s as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn playlist(c: &mut Canvas, k: &Skin, v: &View) {
     let (w, h) = Kind::Playlist.size();
-    let y = if active { 0 } else { 21 };
-    let p = &k.pledit;
+    let (t, p) = (v.touch, v.p);
+    let y = if v.active { 0 } else { 21 };
+    let pe = &k.pledit;
 
     // frame: tiled top, title, corners, sides, bottom
     let mut x = 0;
     while x < w {
-        c.blit(p, 127, y, 25, 20, x, 0);
+        c.blit(pe, 127, y, 25, 20, x, 0);
         x += 25;
     }
-    c.blit(p, 26, y, 100, 20, (w - 100) / 2, 0);
-    c.blit(p, 0, y, 25, 20, 0, 0);
-    c.blit(p, 153, y, 25, 20, w - 25, 0);
+    c.blit(pe, 26, y, 100, 20, (w - 100) / 2, 0);
+    c.blit(pe, 0, y, 25, 20, 0, 0);
+    c.blit(pe, 153, y, 25, 20, w - 25, 0);
     let mut yy = 20;
     while yy < h - 38 {
         let th = 29.min(h - 38 - yy);
-        c.blit(p, 0, 42, 12, th, 0, yy);
-        c.blit(p, 31, 42, 20, th, w - 20, yy);
+        c.blit(pe, 0, 42, 12, th, 0, yy);
+        c.blit(pe, 31, 42, 20, th, w - 20, yy);
         yy += 29;
     }
-    c.blit(p, 0, 72, 125, 38, 0, h - 38);
-    c.blit(p, 126, 72, 150, 38, w - 150, h - 38);
+    c.blit(pe, 0, 72, 125, 38, 0, h - 38);
+    c.blit(pe, 126, 72, 150, 38, w - 150, h - 38);
 
     // list
     c.fill(12, 20, w - 32, h - 58, k.pl_normal_bg);
-    let rows = [
-        ("1. DJ Mike Llama - Llama Whippin' Intro", "0:05"),
-        ("2. Some Artist - Some Song", "3:53"),
-        ("3. Another Artist - Another Song", "4:12"),
-    ];
-    for (i, (name, time)) in rows.iter().enumerate() {
-        let ry = 23 + i as i32 * 9;
-        let color = if i == 0 { k.pl_current } else { k.pl_normal };
-        c.text(k, name, 15, ry, w - 32 - 40, Some(color));
-        c.text(k, time, w - 20 - 4 - 20, ry, 20, Some(color));
+    let list = &p.pl;
+    for r in 0..ROWS {
+        let i = list.scroll + r;
+        let Some(e) = list.entries.get(i) else { break };
+        let ry = 20 + r as i32 * 9;
+        if list.selected.contains(&i) {
+            c.fill(12, ry, w - 32, 9, k.pl_selected_bg);
+        }
+        let color = if list.current == Some(i) { k.pl_current } else { k.pl_normal };
+        let time = e.secs().map(mmss).unwrap_or_default();
+        let name = format!("{}. {}", i + 1, e.title());
+        if let Some(f) = v.font {
+            let mut f = f.borrow_mut();
+            let z = c.zoom() as f32;
+            let px = 8.0 * z;
+            let tw = f.width(&time, px);
+            let right = (w - 20 - 4) as f32 * z;
+            c.ttf(&mut f, &name, 15.0 * z, (ry + 7) as f32 * z, px, color, right - tw - 6.0 * z);
+            c.ttf(&mut f, &time, right - tw, (ry + 7) as f32 * z, px, color, right + 1.0);
+        } else {
+            let tw = time.chars().count() as i32 * 5;
+            c.text(k, &name, 15, ry + 2, w - 32 - 6 - tw - 4, Some(color));
+            c.text(k, &time, w - 20 - 4 - tw, ry + 2, tw, Some(color));
+        }
     }
 
     if is_down(t, Btn::Close) {
-        c.blit(p, 52, 42, 9, 9, w - 11, 3);
+        c.blit(pe, 52, 42, 9, 9, w - 11, 3);
     }
-    let down = is_down(t, Btn::PlScroll);
-    c.blit(p, if down { 61 } else { 52 }, 53, 8, 18, w - 15, 22);
+    // scroll handle
+    let max = list.entries.len().saturating_sub(ROWS);
+    let frac = if max == 0 { 0.0 } else { list.scroll as f32 / max as f32 };
+    let travel = h - 58 - 18;
+    let hy = 20 + (frac * travel as f32).round() as i32;
+    c.blit(pe, if dragging(t, Slider::PlScroll) { 61 } else { 52 }, 53, 8, 18, w - 15, hy);
 
-    // total time and the little time display
-    c.text(k, "0:00/3:58", w - 150 + 11, h - 38 + 10, 60, Some(k.pl_normal));
-    for (b, (bx, by, bw, bh)) in crate::ui::buttons(Kind::Playlist)
-        .into_iter()
-        .filter(|(b, _)| matches!(b, Btn::PlAdd | Btn::PlRem | Btn::PlSel | Btn::PlMisc | Btn::PlList))
-        .map(|(b, r)| (b, (r.x, r.y, r.w, r.h)))
-    {
+    // totals (webamp: left 7, top 10 in the bottom-right corner) and the little clock (left 66, top 23)
+    let sel = list.selected_secs();
+    let line = format!("{}/{}", mmss(sel), mmss(list.total_secs()));
+    c.text(k, &line, w - 150 + 7, h - 38 + 10, 70, None);
+    if p.status != Status::Stopped {
+        let pos = p.position() as i64;
+        let (m, sec) = (pos / 60, pos % 60);
+        let ms = if m >= 10 { format!("{m}") } else { format!("{m}") };
+        let mw = ms.len() as i32 * 5;
+        // the skin draws the colon itself
+        c.text(k, &ms, w - 150 + 66 + 15 - mw, h - 38 + 23, 10, None);
+        c.text(k, &format!("{sec:02}"), w - 150 + 66 + 20, h - 38 + 23, 10, None);
+    }
+    for (b, r) in crate::ui::buttons(Kind::Playlist).into_iter().filter(|(b, _)| {
+        matches!(b, Btn::PlAdd | Btn::PlRem | Btn::PlSel | Btn::PlMisc | Btn::PlList | Btn::Prev | Btn::Play | Btn::Pause | Btn::Stop | Btn::Next | Btn::Eject)
+    }) {
         if is_down(t, b) {
-            c.darken(bx, by, bw, bh);
+            c.darken(r.x, r.y, r.w, r.h);
+        }
+    }
+
+    // pop-up menu
+    if let Some((menu, hover)) = v.menu {
+        let r = menu.rect();
+        for (i, (_, sx, sy)) in menu.items().into_iter().enumerate() {
+            let sel = if hover == Some(i) { 23 } else { 0 };
+            c.blit(pe, sx + sel, sy, 22, 18, r.x, r.y + i as i32 * 18);
         }
     }
 }

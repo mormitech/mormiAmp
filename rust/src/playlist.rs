@@ -1,0 +1,199 @@
+//! The playlist: entries, selection, scrolling, sorting and M3U files.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::meta::{self, Meta};
+
+pub struct Entry {
+    pub path: PathBuf,
+    pub meta: Option<Meta>,
+}
+
+impl Entry {
+    pub fn title(&self) -> String {
+        if let Some(m) = &self.meta {
+            if !m.title.is_empty() {
+                return if m.artist.is_empty() { m.title.clone() } else { format!("{} - {}", m.artist, m.title) };
+            }
+        }
+        self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    pub fn secs(&self) -> Option<f64> {
+        self.meta.as_ref().map(|m| m.secs).filter(|s| *s > 0.0)
+    }
+}
+
+#[derive(Default)]
+pub struct Playlist {
+    pub entries: Vec<Entry>,
+    pub selected: BTreeSet<usize>,
+    pub current: Option<usize>,
+    /// first visible row
+    pub scroll: usize,
+    /// last clicked row, for shift selection
+    pub anchor: usize,
+}
+
+/// Expands folders and keeps only playable files, sorted within each folder.
+pub fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if p.is_dir() {
+            if depth > 8 {
+                return;
+            }
+            let mut kids: Vec<PathBuf> = fs::read_dir(p).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+            kids.sort_by_key(|k| k.to_string_lossy().to_lowercase());
+            for k in kids {
+                walk(&k, out, depth + 1);
+            }
+        } else if meta::is_audio(p) {
+            out.push(p.to_path_buf());
+        } else if p.extension().map(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8")).unwrap_or(false) {
+            out.extend(load_m3u(p));
+        }
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        walk(&p, &mut out, 0);
+    }
+    out
+}
+
+impl Playlist {
+    pub fn add(&mut self, paths: Vec<PathBuf>) -> usize {
+        let first = self.entries.len();
+        for path in paths {
+            self.entries.push(Entry { path, meta: None });
+        }
+        first
+    }
+
+    pub fn clear(&mut self) {
+        *self = Playlist::default();
+    }
+
+    pub fn remove_selected(&mut self) {
+        let sel = std::mem::take(&mut self.selected);
+        let cur_path = self.current.map(|c| self.entries[c].path.clone());
+        let mut i = 0;
+        self.entries.retain(|_| {
+            let keep = !sel.contains(&i);
+            i += 1;
+            keep
+        });
+        // the playing entry may have been removed; its index shifts otherwise
+        self.current = self.current.and_then(|c| {
+            if sel.contains(&c) {
+                None
+            } else {
+                Some(c - sel.iter().filter(|s| **s < c).count())
+            }
+        });
+        let _ = cur_path;
+        self.clamp_scroll(usize::MAX);
+    }
+
+    pub fn crop(&mut self) {
+        let all: BTreeSet<usize> = (0..self.entries.len()).collect();
+        self.selected = &all - &self.selected;
+        self.remove_selected();
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = (0..self.entries.len()).collect();
+    }
+
+    pub fn select_none(&mut self) {
+        self.selected.clear();
+    }
+
+    pub fn invert(&mut self) {
+        let all: BTreeSet<usize> = (0..self.entries.len()).collect();
+        self.selected = &all - &self.selected;
+    }
+
+    pub fn sort(&mut self) {
+        let cur = self.current.map(|c| self.entries[c].path.clone());
+        self.entries.sort_by_key(|e| e.title().to_lowercase());
+        self.current = cur.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.selected.clear();
+    }
+
+    pub fn reverse(&mut self) {
+        let cur = self.current.map(|c| self.entries[c].path.clone());
+        self.entries.reverse();
+        self.current = cur.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.selected.clear();
+    }
+
+    pub fn randomize(&mut self, mut rng: u64) {
+        let cur = self.current.map(|c| self.entries[c].path.clone());
+        for i in (1..self.entries.len()).rev() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            self.entries.swap(i, rng as usize % (i + 1));
+        }
+        self.current = cur.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.selected.clear();
+    }
+
+    pub fn clamp_scroll(&mut self, visible: usize) {
+        let visible = visible.min(self.entries.len().max(1));
+        let max = self.entries.len().saturating_sub(if visible == usize::MAX { 1 } else { visible });
+        self.scroll = self.scroll.min(max);
+    }
+
+    /// Keeps `row` in view
+    pub fn reveal(&mut self, row: usize, visible: usize) {
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + visible {
+            self.scroll = row + 1 - visible;
+        }
+    }
+
+    pub fn total_secs(&self) -> f64 {
+        self.entries.iter().filter_map(|e| e.secs()).sum()
+    }
+
+    pub fn selected_secs(&self) -> f64 {
+        self.selected.iter().filter_map(|&i| self.entries.get(i).and_then(|e| e.secs())).sum()
+    }
+
+    pub fn set_meta(&mut self, path: &Path, m: &Meta) {
+        for e in self.entries.iter_mut().filter(|e| e.path == path) {
+            e.meta = Some(m.clone());
+        }
+    }
+}
+
+pub fn load_m3u(p: &Path) -> Vec<PathBuf> {
+    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    fs::read_to_string(p)
+        .map(|t| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| {
+                    let q = PathBuf::from(l);
+                    if q.is_absolute() { q } else { dir.join(q) }
+                })
+                .filter(|q| q.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_m3u(p: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    let mut s = String::from("#EXTM3U\n");
+    for e in entries {
+        s.push_str(&format!("#EXTINF:{},{}\n{}\n", e.secs().map(|v| v as i64).unwrap_or(-1), e.title(), e.path.display()));
+    }
+    fs::write(p, s)
+}

@@ -19,7 +19,7 @@ pub struct Saved {
     pub pl: Sub,
 }
 
-fn path() -> Option<PathBuf> {
+pub fn dir() -> Option<PathBuf> {
     let base = if cfg!(target_os = "macos") {
         PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
     } else if cfg!(target_os = "windows") {
@@ -30,7 +30,102 @@ fn path() -> Option<PathBuf> {
             _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
         }
     };
-    Some(base.join("mormiAmp").join("layout.txt"))
+    Some(base.join("mormiAmp"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(dir()?.join("layout.txt"))
+}
+
+pub fn playlist_path() -> Option<PathBuf> {
+    Some(dir()?.join("playlist.m3u"))
+}
+
+/// Player settings: volume, balance, equaliser, modes, skin. Plain `key value` lines.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub volume: f32,
+    pub balance: f32,
+    pub eq_on: bool,
+    pub eq_auto: bool,
+    pub eq: [f32; 11],
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub remaining: bool,
+    pub vis: u8,
+    pub skin: Option<String>,
+    pub current: Option<usize>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            volume: 0.78,
+            balance: 0.5,
+            eq_on: true,
+            eq_auto: false,
+            eq: [0.5; 11],
+            shuffle: false,
+            repeat: false,
+            remaining: false,
+            vis: 0,
+            skin: None,
+            current: None,
+        }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    let mut s = Settings::default();
+    let Some(text) = dir().and_then(|d| fs::read_to_string(d.join("settings.txt")).ok()) else { return s };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(' ') else { continue };
+        let v = v.trim();
+        match k {
+            "volume" => s.volume = v.parse().unwrap_or(s.volume),
+            "balance" => s.balance = v.parse().unwrap_or(s.balance),
+            "eq_on" => s.eq_on = v == "1",
+            "eq_auto" => s.eq_auto = v == "1",
+            "eq" => {
+                let vals: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                if vals.len() == 11 {
+                    s.eq.copy_from_slice(&vals);
+                }
+            }
+            "shuffle" => s.shuffle = v == "1",
+            "repeat" => s.repeat = v == "1",
+            "remaining" => s.remaining = v == "1",
+            "vis" => s.vis = v.parse().unwrap_or(0),
+            "skin" if !v.is_empty() => s.skin = Some(v.to_string()),
+            "current" => s.current = v.parse().ok(),
+            _ => {}
+        }
+    }
+    s
+}
+
+pub fn save_settings(s: &Settings) {
+    let Some(dir) = dir() else { return };
+    let _ = fs::create_dir_all(&dir);
+    let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
+    let text = format!(
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\n",
+        s.volume,
+        s.balance,
+        s.eq_on as i32,
+        s.eq_auto as i32,
+        eq.join(","),
+        s.shuffle as i32,
+        s.repeat as i32,
+        s.remaining as i32,
+        s.vis,
+        s.skin.clone().unwrap_or_default(),
+        s.current.map(|c| c.to_string()).unwrap_or_default(),
+    );
+    let tmp = dir.join("settings.tmp");
+    if fs::write(&tmp, text).is_ok() {
+        let _ = fs::rename(tmp, dir.join("settings.txt"));
+    }
 }
 
 pub fn load() -> Option<Saved> {

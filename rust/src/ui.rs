@@ -74,7 +74,6 @@ pub enum Btn {
     PlSel,
     PlMisc,
     PlList,
-    PlScroll,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,6 +81,7 @@ pub enum Slider {
     Volume,
     Balance,
     Seek,
+    PlScroll,
     /// 0 = preamp, 1..=10 = bands
     Eq(usize),
 }
@@ -121,7 +121,13 @@ pub fn buttons(kind: Kind) -> Vec<(Btn, Rect)> {
                 (Btn::PlSel, Rect::new(69, h - 30, 25, 18)),
                 (Btn::PlMisc, Rect::new(98, h - 30, 25, 18)),
                 (Btn::PlList, Rect::new(w - 46, h - 30, 23, 18)),
-                (Btn::PlScroll, Rect::new(w - 15, 22, 8, 18)),
+                // the little transport row (webamp: 10x10 each, left 3 top 22 in the bottom-right part)
+                (Btn::Prev, Rect::new(w - 150 + 3, h - 38 + 22, 10, 10)),
+                (Btn::Play, Rect::new(w - 150 + 13, h - 38 + 22, 10, 10)),
+                (Btn::Pause, Rect::new(w - 150 + 23, h - 38 + 22, 10, 10)),
+                (Btn::Stop, Rect::new(w - 150 + 33, h - 38 + 22, 10, 10)),
+                (Btn::Next, Rect::new(w - 150 + 43, h - 38 + 22, 10, 10)),
+                (Btn::Eject, Rect::new(w - 150 + 53, h - 38 + 22, 10, 10)),
             ]
         }
     }
@@ -141,15 +147,13 @@ pub fn sliders(kind: Kind) -> Vec<(Slider, Rect)> {
             }
             v
         }
-        Kind::Playlist => vec![],
+        Kind::Playlist => vec![(Slider::PlScroll, Rect::new(Kind::Playlist.size().0 - 15, 20, 8, Kind::Playlist.size().1 - 58))],
     }
 }
 
 /// Widget state shared by all windows (nothing here drives audio yet).
 #[derive(Clone)]
 pub struct State {
-    pub shuffle: bool,
-    pub repeat: bool,
     pub eq_on: bool,
     pub eq_auto: bool,
     pub volume: f32,
@@ -160,13 +164,13 @@ pub struct State {
     pub eq_visible: bool,
     pub pl_visible: bool,
     pub doubled: bool,
+    /// show remaining time instead of elapsed
+    pub remaining: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
-            shuffle: false,
-            repeat: false,
             eq_on: true,
             eq_auto: false,
             volume: 0.78,
@@ -176,6 +180,7 @@ impl Default for State {
             eq_visible: true,
             pl_visible: true,
             doubled: false,
+            remaining: false,
         }
     }
 }
@@ -187,4 +192,103 @@ pub struct Touch {
     /// Pointer is still over the pressed button (releasing then activates it)
     pub inside: bool,
     pub slider: Option<Slider>,
+}
+
+/// Playlist pop-up menus (the sprites live in pledit.bmp, one column per menu).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Add,
+    Rem,
+    Sel,
+    Misc,
+    List,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    AddUrl,
+    AddDir,
+    AddFile,
+    RemAll,
+    Crop,
+    RemSel,
+    RemMisc,
+    InvSel,
+    SelZero,
+    SelAll,
+    Sort,
+    FileInfo,
+    Skin,
+    NewList,
+    SaveList,
+    LoadList,
+}
+
+impl Menu {
+    /// Items top to bottom with the sprite's position in pledit.bmp (selected one is 23 px to the right)
+    pub fn items(self) -> Vec<(Act, i32, i32)> {
+        match self {
+            Menu::Add => vec![(Act::AddUrl, 0, 111), (Act::AddDir, 0, 130), (Act::AddFile, 0, 149)],
+            Menu::Rem => vec![(Act::RemMisc, 54, 168), (Act::RemAll, 54, 111), (Act::Crop, 54, 130), (Act::RemSel, 54, 149)],
+            Menu::Sel => vec![(Act::InvSel, 104, 111), (Act::SelZero, 104, 130), (Act::SelAll, 104, 149)],
+            Menu::Misc => vec![(Act::Sort, 154, 111), (Act::FileInfo, 154, 130), (Act::Skin, 154, 149)],
+            Menu::List => vec![(Act::NewList, 204, 111), (Act::SaveList, 204, 130), (Act::LoadList, 204, 149)],
+        }
+    }
+
+    /// The button that opens it
+    pub fn button(self) -> Btn {
+        match self {
+            Menu::Add => Btn::PlAdd,
+            Menu::Rem => Btn::PlRem,
+            Menu::Sel => Btn::PlSel,
+            Menu::Misc => Btn::PlMisc,
+            Menu::List => Btn::PlList,
+        }
+    }
+
+    pub fn from_button(b: Btn) -> Option<Menu> {
+        Some(match b {
+            Btn::PlAdd => Menu::Add,
+            Btn::PlRem => Menu::Rem,
+            Btn::PlSel => Menu::Sel,
+            Btn::PlMisc => Menu::Misc,
+            Btn::PlList => Menu::List,
+            _ => return None,
+        })
+    }
+
+    /// Pop-up rectangle in playlist window coordinates, growing up from the button
+    pub fn rect(self) -> Rect {
+        let b = buttons(Kind::Playlist).into_iter().find(|(k, _)| *k == self.button()).map(|(_, r)| r).unwrap();
+        let n = self.items().len() as i32;
+        Rect::new(b.x, b.y + b.h - n * 18, 22, n * 18)
+    }
+}
+
+
+/// Winamp's built-in equaliser presets (webamp's presets/builtin.json): .eqf bytes, 1 (min) ..= 64 (max), 33 is flat
+pub const PRESETS: &[(&str, [u8; 11])] = &[
+    ("Classical", [33, 33, 33, 33, 33, 33, 33, 20, 20, 20, 16]),
+    ("Club", [33, 33, 33, 38, 42, 42, 42, 38, 33, 33, 33]),
+    ("Dance", [33, 48, 44, 36, 32, 32, 22, 20, 20, 32, 32]),
+    ("Laptop speakers/headphones", [33, 40, 50, 41, 26, 28, 35, 40, 48, 53, 56]),
+    ("Large hall", [33, 49, 49, 42, 42, 33, 24, 24, 24, 33, 33]),
+    ("Party", [33, 44, 44, 33, 33, 33, 33, 33, 33, 44, 44]),
+    ("Pop", [33, 29, 40, 44, 45, 41, 30, 28, 28, 29, 29]),
+    ("Reggae", [33, 33, 33, 31, 22, 33, 43, 43, 33, 33, 33]),
+    ("Rock", [33, 45, 40, 23, 19, 26, 39, 47, 50, 50, 50]),
+    ("Soft", [33, 40, 35, 30, 28, 30, 39, 46, 48, 50, 52]),
+    ("Ska", [33, 28, 24, 25, 31, 39, 42, 47, 48, 50, 48]),
+    ("Full Bass", [33, 48, 48, 48, 42, 35, 25, 18, 15, 14, 14]),
+    ("Soft Rock", [33, 39, 39, 36, 31, 25, 23, 26, 31, 37, 47]),
+    ("Full Treble", [33, 16, 16, 16, 25, 37, 50, 58, 58, 58, 60]),
+    ("Full Bass & Treble", [33, 44, 42, 33, 20, 24, 35, 46, 50, 52, 52]),
+    ("Live", [33, 24, 33, 39, 41, 42, 42, 39, 37, 37, 36]),
+    ("Techno", [33, 45, 42, 33, 23, 24, 33, 45, 48, 48, 47]),
+];
+
+/// An .eqf value as a 0..=1 slider position, like webamp's normalizeEqBand
+pub fn eqf_to_slider(v: u8) -> f32 {
+    (v as f32 - 1.0) / 63.0
 }

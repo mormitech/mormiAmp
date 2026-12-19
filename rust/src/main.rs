@@ -1,43 +1,59 @@
-//! Layout spike: three borderless Winamp windows (main, equalizer, playlist)
-//! drawn from a real classic skin. No player, no menus: this is about how the
-//! windows look and behave.
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+//! mormiAmp: a native Winamp-style player.
 //!
-//! - drag a window by its title bar; windows dock to each other and the screen edge
-//! - dragging main moves everything docked to it, a sub window moves itself and
-//!   what hangs off it
-//! - buttons and sliders have pressed states; EQ / PL / [x] show and hide windows
-//! - Ctrl+D toggles double size for the main window
-//! - the layout is remembered between runs
+//! Three skinned windows (main, equalizer, playlist) that dock and snap to each
+//! other, drawn from classic .wsz skins. Playback is symphonia + cpal; the
+//! equaliser, volume/balance handling, spectrum and key bindings follow webamp.
 
+mod audio;
 mod config;
+mod dialogs;
 mod draw;
+mod font;
 mod geom;
+mod meta;
 mod platform;
+mod player;
+mod playlist;
 mod skin;
+mod spline;
 mod ui;
+mod vis;
 
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use softbuffer::{Context, Surface};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, ModifiersState, PhysicalKey},
-    window::{Window, WindowId},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    window::{Window, WindowId, WindowLevel},
 };
 
-use config::{Saved, Sub};
-use draw::Canvas;
+use config::{Saved, Settings, Sub};
+use dialogs::{Cmd, Colors, Info, InfoHit, Item, Popup, INFO_H, INFO_W};
+use draw::{Canvas, View, ROWS};
 use geom::{adjacent, snap, R};
+use player::{Player, Status};
 use skin::Skin;
-use ui::{buttons, sliders, Btn, Kind, Slider, State, Touch};
+use ui::{buttons, sliders, Act, Btn, Kind, Menu, Slider, State, Touch};
 
 type Surf = Surface<Arc<Window>, Arc<Window>>;
 
-/// Snap distance in logical pixels
-const SNAP: f64 = 10.0;
+/// Snap distance in logical pixels (webamp uses 15)
+const SNAP: f64 = 15.0;
+const MARQUEE_MAX_LENGTH: usize = 31;
+const MARQUEE_SEPARATOR: &str = " *** ";
 
 struct Win {
     kind: Kind,
@@ -61,30 +77,152 @@ struct Drag {
     screen: Option<R>,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Skin(usize),
+    Popup,
+    Info,
+}
+
 struct App {
     context: Option<Context<Arc<Window>>>,
     wins: Vec<Win>,
-    ids: HashMap<WindowId, usize>,
+    ids: HashMap<WindowId, Target>,
     drag: Option<Drag>,
     skin: Skin,
+    /// which skin is loaded: `None` is the built-in classic one, `builtin:N` a bundled skin, else a file
+    skin_path: Option<String>,
     st: State,
     mods: ModifiersState,
     /// Sub windows hidden while main is minimised
     minimised: Vec<usize>,
+    player: Player,
+    font: Option<RefCell<font::Font>>,
+    popup: Option<Popup>,
+    info: Option<Info>,
+    /// open playlist menu, highlighted item, and whether the mouse has moved since it opened
+    menu: Option<(Menu, Option<usize>, bool)>,
+    marquee_step: usize,
+    marquee_title: String,
+    next_marquee: Instant,
+    next_tick: Instant,
+    last_click: Option<(Instant, usize)>,
+    last_sec: i64,
+    dropped: Vec<PathBuf>,
+    dirty: bool,
+    last_save: Instant,
+    info_cursor: (f64, f64),
+    /// files given on the command line start playing
+    autoplay: Option<usize>,
 }
 
 impl App {
     fn new() -> Self {
-        App {
+        let settings = config::load_settings();
+        let skin_path = settings.skin.clone();
+        let skin = match skin_path.as_deref().and_then(Self::skin_bytes) {
+            Some(bytes) => Skin::load(Some(&bytes)),
+            None => Skin::load(None),
+        };
+        let mut player = Player::new();
+        player.shuffle = settings.shuffle;
+        player.repeat = settings.repeat;
+        player.vis.mode = match settings.vis {
+            1 => vis::Mode::Scope,
+            2 => vis::Mode::Off,
+            _ => vis::Mode::Bars,
+        };
+        if let Some(list) = config::playlist_path() {
+            let files = playlist::load_m3u(&list);
+            player.add(files);
+        }
+        if let Some(c) = settings.current.filter(|c| *c < player.pl.entries.len()) {
+            player.pl.current = Some(c);
+            player.pl.reveal(c, ROWS);
+        }
+        let st = State {
+            eq_on: settings.eq_on,
+            eq_auto: settings.eq_auto,
+            volume: settings.volume,
+            balance: settings.balance,
+            eq: settings.eq,
+            remaining: settings.remaining,
+            ..State::default()
+        };
+        let mut app = App {
             context: None,
             wins: Vec::new(),
             ids: HashMap::new(),
             drag: None,
-            skin: Skin::load(include_bytes!("../assets/base-2.91.wsz")),
-            st: State::default(),
+            skin,
+            skin_path,
+            st,
             mods: ModifiersState::default(),
             minimised: Vec::new(),
+            player,
+            font: font::Font::load().map(RefCell::new),
+            popup: None,
+            info: None,
+            menu: None,
+            marquee_step: 0,
+            marquee_title: String::new(),
+            next_marquee: Instant::now(),
+            next_tick: Instant::now(),
+            last_click: None,
+            last_sec: -1,
+            dropped: Vec::new(),
+            dirty: false,
+            last_save: Instant::now(),
+            info_cursor: (0.0, 0.0),
+            autoplay: None,
+        };
+        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        if !args.is_empty() {
+            app.player.pl.clear();
+            app.autoplay = app.player.add(args);
         }
+        app.apply_audio();
+        app
+    }
+
+    fn apply_audio(&self) {
+        self.player.engine.set_volume(self.st.volume);
+        // webamp: a balance within 25% of the middle snaps to it
+        self.player.engine.set_balance(self.st.balance);
+        self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            volume: self.st.volume,
+            balance: self.st.balance,
+            eq_on: self.st.eq_on,
+            eq_auto: self.st.eq_auto,
+            eq: self.st.eq,
+            shuffle: self.player.shuffle,
+            repeat: self.player.repeat,
+            remaining: self.st.remaining,
+            vis: match self.player.vis.mode {
+                vis::Mode::Bars => 0,
+                vis::Mode::Scope => 1,
+                vis::Mode::Off => 2,
+            },
+            skin: self.skin_path.clone(),
+            current: self.player.pl.current,
+        }
+    }
+
+    /// Writes settings and the playlist to disk
+    fn persist(&mut self) {
+        config::save_settings(&self.settings());
+        if let Some(p) = config::playlist_path() {
+            let _ = playlist::save_m3u(&p, &self.player.pl.entries);
+        }
+        if !self.wins.is_empty() {
+            self.save_layout();
+        }
+        self.dirty = false;
+        self.last_save = Instant::now();
     }
 
     fn logical_size(&self, kind: Kind) -> (i32, i32) {
@@ -121,7 +259,7 @@ impl App {
         }
         let surface = Surface::new(self.context.as_ref().unwrap(), window.clone()).expect("surface");
 
-        self.ids.insert(window.id(), self.wins.len());
+        self.ids.insert(window.id(), Target::Skin(self.wins.len()));
         self.wins.push(Win {
             kind,
             window,
@@ -133,10 +271,22 @@ impl App {
         });
     }
 
+    fn marquee_offset(&self) -> i32 {
+        let t = &self.marquee_title;
+        if t.chars().count() < MARQUEE_MAX_LENGTH {
+            return 0;
+        }
+        let cycle = (t.chars().count() + MARQUEE_SEPARATOR.len()) * 5;
+        ((self.marquee_step * 5) % cycle) as i32
+    }
+
     fn redraw(&mut self, index: usize) {
         let active = self.wins.iter().any(|w| w.focused);
         let zoom = self.zoom(index);
-        let win = &mut self.wins[index];
+        let marquee = self.marquee_offset();
+        let menu = self.menu.map(|(m, h, _)| (m, h));
+        let App { wins, skin, st, player, font, .. } = self;
+        let win = &mut wins[index];
         let size = win.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return;
@@ -144,7 +294,16 @@ impl App {
         win.surface.resize(w, h).ok();
         let Ok(mut buffer) = win.surface.buffer_mut() else { return };
         let mut canvas = Canvas::new(&mut buffer, size.width, size.height, zoom);
-        draw::draw(win.kind, &mut canvas, &self.skin, &self.st, &win.touch, active);
+        let view = View {
+            st,
+            p: player,
+            touch: &win.touch,
+            active,
+            menu: if win.kind == Kind::Playlist { menu } else { None },
+            marquee,
+            font: font.as_ref(),
+        };
+        draw::draw(win.kind, &mut canvas, skin, &view);
         buffer.present().ok();
     }
 
@@ -324,10 +483,433 @@ impl App {
         seen
     }
 
+
+
+    // --- player actions ---
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn pick_files(&self) -> Vec<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Open audio files")
+            .add_filter("Audio", meta::AUDIO_EXT)
+            .add_filter("Playlists", &["m3u", "m3u8"])
+            .pick_files()
+            .unwrap_or_default()
+    }
+
+    /// Loads files and starts playing the first new one
+    fn play_files(&mut self, paths: Vec<PathBuf>) {
+        if let Some(first) = self.player.add(paths) {
+            self.player.play_index(first);
+            self.player.pl.reveal(first, ROWS);
+        }
+        self.after_list_change();
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        self.player.add(paths);
+        self.after_list_change();
+    }
+
+    fn after_list_change(&mut self) {
+        let n = self.player.pl.entries.len();
+        self.player.pl.clamp_scroll(ROWS);
+        let _ = n;
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn release_input(&mut self) {
+        // modal dialogs swallow the mouse release
+        for w in &mut self.wins {
+            w.touch = Touch::default();
+        }
+        self.drag = None;
+    }
+
+    fn skin_bytes(id: &str) -> Option<Vec<u8>> {
+        match id.strip_prefix("builtin:") {
+            Some(n) => skin::BUILTIN.get(n.parse::<usize>().ok()?).map(|s| s.1.to_vec()),
+            None => std::fs::read(id).ok(),
+        }
+    }
+
+    fn load_skin(&mut self, id: Option<String>) {
+        match id {
+            Some(id) => match Self::skin_bytes(&id) {
+                Some(bytes) => {
+                    self.skin = Skin::load(Some(&bytes));
+                    self.skin_path = Some(id);
+                }
+                None => return,
+            },
+            None => {
+                self.skin = Skin::load(None);
+                self.skin_path = None;
+            }
+        }
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn is_skin(p: &std::path::Path) -> bool {
+        p.extension().map(|e| e.eq_ignore_ascii_case("wsz") || e.eq_ignore_ascii_case("zip")).unwrap_or(false)
+    }
+
+    fn toggle_win(&mut self, i: usize) {
+        let v = !self.wins[i].visible;
+        self.set_visible(i, v);
+    }
+
+    fn set_time_mode(&mut self, remaining: bool) {
+        self.st.remaining = remaining;
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        self.st.volume = v.clamp(0.0, 1.0);
+        self.player.engine.set_volume(self.st.volume);
+        self.mark_dirty();
+        self.wins[0].window.request_redraw();
+    }
+
+    fn apply_preset(&mut self, i: usize) {
+        let p = ui::PRESETS[i].1;
+        let snapped = |v: f32| if (v - 0.5).abs() < 0.05 { 0.5 } else { v };
+        for (k, b) in p.iter().enumerate() {
+            self.st.eq[k] = snapped(ui::eqf_to_slider(*b));
+        }
+        self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn run_cmd(&mut self, el: &ActiveEventLoop, cmd: Cmd) {
+        match cmd {
+            Cmd::OpenFiles => {
+                let f = self.pick_files();
+                self.release_input();
+                self.play_files(f);
+            }
+            Cmd::OpenFolder => {
+                let d = rfd::FileDialog::new().set_title("Open folder").pick_folder();
+                self.release_input();
+                if let Some(d) = d {
+                    self.play_files(vec![d]);
+                }
+            }
+            Cmd::ToggleEq => self.toggle_win(1),
+            Cmd::TogglePl => self.toggle_win(2),
+            Cmd::LoadSkin => {
+                let f = rfd::FileDialog::new().set_title("Load skin").add_filter("Winamp skin", &["wsz", "zip"]).pick_file();
+                self.release_input();
+                if let Some(f) = f {
+                    self.load_skin(Some(f.display().to_string()));
+                }
+            }
+            Cmd::BaseSkin => self.load_skin(None),
+            Cmd::Skin(i) => self.load_skin(Some(format!("builtin:{i}"))),
+            Cmd::TimeElapsed => self.set_time_mode(false),
+            Cmd::TimeRemaining => self.set_time_mode(true),
+            Cmd::DoubleSize => self.toggle_double(),
+            Cmd::Repeat => {
+                self.player.repeat = !self.player.repeat;
+                self.mark_dirty();
+                self.redraw_all();
+            }
+            Cmd::Shuffle => {
+                self.player.shuffle = !self.player.shuffle;
+                self.mark_dirty();
+                self.redraw_all();
+            }
+            Cmd::VisBars => self.set_vis(vis::Mode::Bars),
+            Cmd::VisScope => self.set_vis(vis::Mode::Scope),
+            Cmd::VisOff => self.set_vis(vis::Mode::Off),
+            Cmd::Prev => self.player.prev(),
+            Cmd::Play => self.player.play(),
+            Cmd::Pause => self.player.pause(),
+            Cmd::Stop => self.player.stop(),
+            Cmd::Next => self.player.next(),
+            Cmd::Exit => {
+                self.persist();
+                el.exit();
+            }
+            Cmd::Preset(i) => self.apply_preset(i),
+            Cmd::PresetFlat => {
+                self.st.eq = [0.5; 11];
+                self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
+                self.mark_dirty();
+            }
+            Cmd::FileInfo => self.open_info_current(el),
+            Cmd::SortTitle => {
+                self.player.pl.sort();
+                self.after_list_change();
+            }
+            Cmd::SortReverse => {
+                self.player.pl.reverse();
+                self.after_list_change();
+            }
+            Cmd::SortRandom => {
+                let r = self.player.rand() as u64 | 1;
+                self.player.pl.randomize(r);
+                self.after_list_change();
+            }
+        }
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn set_vis(&mut self, m: vis::Mode) {
+        self.player.vis.mode = m;
+        self.player.vis.clear();
+    }
+
+    /// Playlist menu items
+    fn do_act(&mut self, el: &ActiveEventLoop, act: Act) {
+        match act {
+            Act::AddUrl => {}
+            Act::AddDir => {
+                let d = rfd::FileDialog::new().set_title("Add folder").pick_folder();
+                self.release_input();
+                if let Some(d) = d {
+                    self.add_files(vec![d]);
+                }
+            }
+            Act::AddFile => {
+                let f = self.pick_files();
+                self.release_input();
+                self.add_files(f);
+            }
+            Act::RemAll | Act::NewList => {
+                self.player.stop();
+                self.player.pl.clear();
+                self.after_list_change();
+            }
+            Act::Crop => {
+                self.player.pl.crop();
+                self.after_list_change();
+            }
+            Act::RemSel => self.remove_selected(),
+            Act::RemMisc => {
+                self.player.pl.select_none();
+                let missing: std::collections::BTreeSet<usize> = self
+                    .player
+                    .pl
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.path.exists())
+                    .map(|(i, _)| i)
+                    .collect();
+                self.player.pl.selected = missing;
+                self.remove_selected();
+            }
+            Act::InvSel => self.player.pl.invert(),
+            Act::SelZero => self.player.pl.select_none(),
+            Act::SelAll => self.player.pl.select_all(),
+            Act::Sort => {
+                let at = self.playlist_screen_point(Menu::Misc.rect().x as f64, Menu::Misc.rect().y as f64);
+                self.open_popup(
+                    el,
+                    vec![
+                        Item::new("Sort list by title", Cmd::SortTitle),
+                        Item::new("Reverse list", Cmd::SortReverse),
+                        Item::new("Randomize list", Cmd::SortRandom),
+                    ],
+                    at,
+                );
+            }
+            Act::FileInfo => self.open_info(el),
+            Act::Skin => self.run_cmd(el, Cmd::LoadSkin),
+            Act::SaveList => {
+                let f = rfd::FileDialog::new().set_title("Save playlist").add_filter("M3U playlist", &["m3u"]).set_file_name("playlist.m3u").save_file();
+                self.release_input();
+                if let Some(f) = f {
+                    let _ = playlist::save_m3u(&f, &self.player.pl.entries);
+                }
+            }
+            Act::LoadList => {
+                let f = rfd::FileDialog::new().set_title("Load playlist").add_filter("M3U playlist", &["m3u", "m3u8"]).pick_file();
+                self.release_input();
+                if let Some(f) = f {
+                    self.add_files(vec![f]);
+                }
+            }
+        }
+        self.redraw_all();
+    }
+
+    fn remove_selected(&mut self) {
+        let removing_current = self.player.pl.current.map(|c| self.player.pl.selected.contains(&c)).unwrap_or(false);
+        self.player.pl.remove_selected();
+        if removing_current {
+            self.player.stop();
+        }
+        self.after_list_change();
+    }
+
+    /// Screen position (physical) of a point in the playlist window given in skin pixels
+    fn playlist_screen_point(&self, x: f64, y: f64) -> PhysicalPosition<i32> {
+        let w = &self.wins[2];
+        let p = w.window.outer_position().unwrap_or_default();
+        let s = w.window.scale_factor();
+        PhysicalPosition::new(p.x + (x * s) as i32, p.y + (y * s) as i32)
+    }
+
+    // --- pop-up and dialog windows ---
+
+    fn close_popup(&mut self) {
+        if let Some(p) = self.popup.take() {
+            self.ids.remove(&p.window.id());
+        }
+    }
+
+    fn open_popup(&mut self, el: &ActiveEventLoop, items: Vec<Item>, at: PhysicalPosition<i32>) {
+        self.close_popup();
+        let mut g = self.font.as_ref().map(|f| f.borrow_mut());
+        let (w, h) = Popup::measure(&items, g.as_deref_mut());
+        drop(g);
+        let main = &self.wins[0].window;
+        let s = main.scale_factor();
+        let mut pos = at;
+        if let Some(m) = main.current_monitor() {
+            let (mp, ms) = (m.position(), m.size());
+            let (pw, ph) = ((w as f64 * s) as i32, (h as f64 * s) as i32);
+            if pos.x + pw > mp.x + ms.width as i32 {
+                pos.x = mp.x + ms.width as i32 - pw;
+            }
+            if pos.y + ph > mp.y + ms.height as i32 {
+                pos.y = (at.y - ph).max(mp.y);
+            }
+        }
+        let attrs = Window::default_attributes()
+            .with_title("")
+            .with_inner_size(LogicalSize::new(w as f64, h as f64))
+            .with_position(pos)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop);
+        let attrs = platform::auxiliary_attributes(attrs, Kind::Equalizer, Some(&**main));
+        let window = match el.create_window(attrs) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("popup window failed: {e}");
+                return;
+            }
+        };
+        let window = Arc::new(window);
+        platform::after_create(&window, Kind::Equalizer);
+        let Some(ctx) = self.context.as_ref() else { return };
+        let Ok(surface) = Surface::new(ctx, window.clone()) else { return };
+        window.focus_window();
+        self.ids.insert(window.id(), Target::Popup);
+        self.popup = Some(Popup { window, surface, items, hover: None, opened: Instant::now() });
+    }
+
+    fn main_menu(&self) -> Vec<Item> {
+        let pl = &self.player;
+        let vis = pl.vis.mode;
+        vec![
+            Item::new("Play file...", Cmd::OpenFiles).hint("L"),
+            Item::new("Play folder...", Cmd::OpenFolder),
+            Item::sep(),
+            Item::checked("Equalizer", Cmd::ToggleEq, self.st.eq_visible).hint("Alt+G"),
+            Item::checked("Playlist editor", Cmd::TogglePl, self.st.pl_visible).hint("Alt+E"),
+            Item::sep(),
+            Item::checked("Base skin", Cmd::BaseSkin, self.skin_path.is_none()),
+        ]
+        .into_iter()
+        .chain(skin::BUILTIN.iter().enumerate().map(|(i, s)| {
+            Item::checked(s.0, Cmd::Skin(i), self.skin_path.as_deref() == Some(&format!("builtin:{i}")))
+        }))
+        .chain([
+            Item::new("Load skin file...", Cmd::LoadSkin),
+            Item::sep(),
+            Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining),
+            Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T"),
+            Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
+            Item::checked("Repeat", Cmd::Repeat, pl.repeat).hint("R"),
+            Item::checked("Shuffle", Cmd::Shuffle, pl.shuffle).hint("S"),
+            Item::sep(),
+            Item::checked("Spectrum analyzer", Cmd::VisBars, vis == vis::Mode::Bars),
+            Item::checked("Oscilloscope", Cmd::VisScope, vis == vis::Mode::Scope),
+            Item::checked("No visualization", Cmd::VisOff, vis == vis::Mode::Off),
+            Item::sep(),
+            Item::new("Previous", Cmd::Prev).hint("Z"),
+            Item::new("Play", Cmd::Play).hint("X"),
+            Item::new("Pause", Cmd::Pause).hint("C"),
+            Item::new("Stop", Cmd::Stop).hint("V"),
+            Item::new("Next", Cmd::Next).hint("B"),
+            Item::sep(),
+            Item::new("File info...", Cmd::FileInfo).hint("Alt+3"),
+            Item::sep(),
+            Item::new("Exit", Cmd::Exit),
+        ])
+        .collect()
+    }
+
+    fn open_info(&mut self, el: &ActiveEventLoop) {
+        let pl = &self.player.pl;
+        let idx = pl.selected.iter().next().copied().or(pl.current);
+        let Some(path) = idx.and_then(|i| pl.entries.get(i)).map(|e| e.path.clone()) else { return };
+        if let Some(i) = self.info.take() {
+            self.ids.remove(&i.window.id());
+        }
+        let m = meta::read(&path);
+        let main = &self.wins[0].window;
+        let at = main.outer_position().unwrap_or_default();
+        let s = main.scale_factor();
+        let attrs = Window::default_attributes()
+            .with_title("File Info")
+            .with_inner_size(LogicalSize::new(INFO_W as f64, INFO_H as f64))
+            .with_position(PhysicalPosition::new(at.x + (30.0 * s) as i32, at.y + (30.0 * s) as i32))
+            .with_resizable(false);
+        let Ok(window) = el.create_window(attrs) else { return };
+        let window = Arc::new(window);
+        let Some(ctx) = self.context.as_ref() else { return };
+        let Ok(surface) = Surface::new(ctx, window.clone()) else { return };
+        self.ids.insert(window.id(), Target::Info);
+        window.focus_window();
+        self.info = Some(Info::new(window, surface, path, m));
+    }
+
+    fn close_info(&mut self) {
+        if let Some(i) = self.info.take() {
+            self.ids.remove(&i.window.id());
+        }
+    }
+
+    fn save_info(&mut self) {
+        let Some(info) = &mut self.info else { return };
+        let m = info.collect();
+        match meta::write(&info.path, &m) {
+            Ok(()) => {
+                let path = info.path.clone();
+                let fresh = meta::read(&path);
+                self.player.pl.set_meta(&path, &fresh);
+                if self.player.pl.current.and_then(|c| self.player.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
+                    self.player.info = Some(fresh);
+                }
+                self.close_info();
+                self.redraw_all();
+            }
+            Err(e) => info.message = Some(format!("Could not save: {e}")),
+        }
+    }
+
+    // --- buttons and sliders ---
+
     fn activate(&mut self, event_loop: &ActiveEventLoop, index: usize, b: Btn) {
         let kind = self.wins[index].kind;
         match b {
-            Btn::Close if kind == Kind::Main => event_loop.exit(),
+            Btn::Close if kind == Kind::Main => {
+                self.persist();
+                event_loop.exit()
+            }
             Btn::Close => self.set_visible(index, false),
             Btn::Minimize => {
                 self.minimised = (1..self.wins.len()).filter(|&i| self.wins[i].visible).collect();
@@ -336,43 +918,226 @@ impl App {
                 }
                 self.wins[0].window.set_minimized(true);
             }
-            Btn::Shuffle => self.st.shuffle = !self.st.shuffle,
-            Btn::Repeat => self.st.repeat = !self.st.repeat,
-            Btn::EqOn => self.st.eq_on = !self.st.eq_on,
+            Btn::Prev => self.player.prev(),
+            Btn::Play => self.player.play(),
+            Btn::Pause => self.player.pause(),
+            Btn::Stop => self.player.stop(),
+            Btn::Next => self.player.next(),
+            Btn::Eject => self.run_cmd(event_loop, Cmd::OpenFiles),
+            Btn::Shuffle => {
+                self.player.shuffle = !self.player.shuffle;
+            }
+            Btn::Repeat => {
+                self.player.repeat = !self.player.repeat;
+            }
+            Btn::EqOn => {
+                self.st.eq_on = !self.st.eq_on;
+                self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
+            }
             Btn::EqAuto => self.st.eq_auto = !self.st.eq_auto,
-            Btn::EqToggle => {
-                let v = !self.wins[1].visible;
-                self.set_visible(1, v);
+            Btn::EqPresets => {
+                let mut items: Vec<Item> = ui::PRESETS.iter().enumerate().map(|(i, p)| Item::new(p.0, Cmd::Preset(i))).collect();
+                items.push(Item::sep());
+                items.push(Item::new("Reset to flat", Cmd::PresetFlat));
+                let r = buttons(Kind::Equalizer).into_iter().find(|(k, _)| *k == Btn::EqPresets).map(|(_, r)| r).unwrap();
+                let p = self.wins[index].window.outer_position().unwrap_or_default();
+                let s = self.wins[index].window.scale_factor();
+                let at = PhysicalPosition::new(p.x + (r.x as f64 * s) as i32, p.y + ((r.y + r.h) as f64 * s) as i32);
+                self.open_popup(event_loop, items, at);
             }
-            Btn::PlToggle => {
-                let v = !self.wins[2].visible;
-                self.set_visible(2, v);
-            }
+            Btn::EqToggle => self.toggle_win(1),
+            Btn::PlToggle => self.toggle_win(2),
             _ => {}
         }
+        self.mark_dirty();
+        self.redraw_all();
     }
 
     fn set_slider(&mut self, s: Slider, x: f64, y: f64) {
-        let rect = sliders(match s {
+        let kind = match s {
             Slider::Eq(_) => Kind::Equalizer,
+            Slider::PlScroll => Kind::Playlist,
             _ => Kind::Main,
-        })
-        .into_iter()
-        .find(|(k, _)| *k == s)
-        .map(|(_, r)| r);
+        };
+        let rect = sliders(kind).into_iter().find(|(k, _)| *k == s).map(|(_, r)| r);
         let Some(r) = rect else { return };
         let along = |pos: f64, start: i32, len: i32, thumb: i32| {
             (((pos - start as f64) - thumb as f64 / 2.0) / (len - thumb) as f64).clamp(0.0, 1.0) as f32
         };
         match s {
-            Slider::Volume => self.st.volume = along(x, r.x, r.w, 14),
-            Slider::Balance => {
+            Slider::Volume => {
                 let v = along(x, r.x, r.w, 14);
-                // snap to the centre like Winamp does
-                self.st.balance = if (v - 0.5).abs() < 0.06 { 0.5 } else { v };
+                self.set_volume(v);
+            }
+            Slider::Balance => {
+                let signed = (along(x, r.x, r.w, 14) - 0.5) * 2.0;
+                // webamp: the balance clips to the centre
+                self.st.balance = if signed.abs() < 0.25 { 0.5 } else { signed / 2.0 + 0.5 };
+                self.player.engine.set_balance(self.st.balance);
+                self.mark_dirty();
             }
             Slider::Seek => self.st.seek = along(x, r.x, r.w, 29),
-            Slider::Eq(i) => self.st.eq[i] = 1.0 - along(y, r.y, r.h, 11),
+            Slider::Eq(i) => {
+                let v = 1.0 - along(y, r.y, r.h, 11);
+                // webamp snaps bands within 5% of the middle to 0 dB
+                self.st.eq[i] = if (v - 0.5).abs() < 0.05 { 0.5 } else { v };
+                self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
+                self.mark_dirty();
+            }
+            Slider::PlScroll => {
+                let max = self.player.pl.entries.len().saturating_sub(ROWS);
+                let f = along(y, r.y, r.h, 18);
+                self.player.pl.scroll = (f * max as f32).round() as usize;
+            }
+        }
+    }
+
+    // --- playlist window clicks ---
+
+    fn playlist_row(&self, x: f64, y: f64) -> Option<usize> {
+        let (w, _) = Kind::Playlist.size();
+        if x < 12.0 || x >= (w - 20) as f64 || y < 20.0 {
+            return None;
+        }
+        let row = ((y - 20.0) / 9.0) as usize;
+        if row >= ROWS {
+            return None;
+        }
+        let i = self.player.pl.scroll + row;
+        (i < self.player.pl.entries.len()).then_some(i)
+    }
+
+    fn click_row(&mut self, i: usize) {
+        let pl = &mut self.player.pl;
+        if self.mods.shift_key() {
+            let (a, b) = (i.min(pl.anchor), i.max(pl.anchor));
+            pl.selected = (a..=b).collect();
+        } else if self.mods.control_key() || self.mods.super_key() {
+            if !pl.selected.remove(&i) {
+                pl.selected.insert(i);
+            }
+            pl.anchor = i;
+        } else {
+            if !pl.selected.contains(&i) {
+                pl.selected.clear();
+                pl.selected.insert(i);
+            }
+            pl.anchor = i;
+        }
+    }
+
+    // --- keyboard ---
+
+    fn key(&mut self, el: &ActiveEventLoop, ev: &winit::event::KeyEvent) {
+        if ev.state != ElementState::Pressed {
+            return;
+        }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        let code = match ev.physical_key {
+            PhysicalKey::Code(c) => Some(c),
+            _ => None,
+        };
+        if ctrl {
+            if ev.repeat {
+                return;
+            }
+            match code {
+                Some(KeyCode::KeyD) => self.toggle_double(),
+                Some(KeyCode::KeyT) => self.set_time_mode(!self.st.remaining),
+                Some(KeyCode::KeyR) => {
+                    self.player.pl.reverse();
+                    self.after_list_change();
+                }
+                Some(KeyCode::KeyA) => {
+                    self.player.pl.select_all();
+                    self.redraw_all();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.mods.alt_key() {
+            match code {
+                Some(KeyCode::KeyW) => {}
+                Some(KeyCode::KeyE) => self.toggle_win(2),
+                Some(KeyCode::KeyG) => self.toggle_win(1),
+                Some(KeyCode::Digit3) => self.open_info(el),
+                _ => {}
+            }
+            return;
+        }
+
+        // named keys
+        match &ev.logical_key {
+            Key::Named(NamedKey::ArrowLeft) => {
+                let p = self.player.position();
+                self.player.seek_secs(p - 5.0);
+                return;
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                let p = self.player.position();
+                self.player.seek_secs(p + 5.0);
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.set_volume(self.st.volume + 0.01);
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.set_volume(self.st.volume - 0.01);
+                return;
+            }
+            Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                self.remove_selected();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(i) = self.player.pl.selected.iter().next().copied() {
+                    self.player.play_index(i);
+                    self.redraw_all();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if ev.repeat {
+            return;
+        }
+        match code {
+            Some(KeyCode::Numpad1) => self.player.next_n(-10),
+            Some(KeyCode::Numpad3) => self.player.next_n(10),
+            Some(KeyCode::Numpad0) => self.run_cmd(el, Cmd::OpenFiles),
+            _ => {
+                if let Key::Character(c) = &ev.logical_key {
+                    match c.to_ascii_lowercase().as_str() {
+                        "z" => self.player.prev(),
+                        "x" => self.player.play(),
+                        "c" => self.player.pause(),
+                        "v" => self.player.stop(),
+                        "b" => self.player.next(),
+                        "r" => self.player.repeat = !self.player.repeat,
+                        "s" => self.player.shuffle = !self.player.shuffle,
+                        "l" => self.run_cmd(el, Cmd::OpenFiles),
+                        _ => return,
+                    }
+                }
+            }
+        }
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
+    fn process_dropped(&mut self) {
+        if self.dropped.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.dropped);
+        if let Some(skin) = all.iter().find(|p| Self::is_skin(p)).cloned() {
+            self.load_skin(Some(skin.display().to_string()));
+        }
+        let rest: Vec<PathBuf> = all.into_iter().filter(|p| !Self::is_skin(p)).collect();
+        if !rest.is_empty() {
+            self.play_files(rest);
         }
     }
 }
@@ -399,11 +1164,7 @@ impl ApplicationHandler for App {
 
         let (mw, mh) = self.logical_size(Kind::Main);
         let (origin, eq, pl) = match saved {
-            Some(s) if on_screen(s.main.0 as f64 + 40.0, s.main.1 as f64 + 10.0) => (
-                (s.main.0 as f64, s.main.1 as f64),
-                s.eq,
-                s.pl,
-            ),
+            Some(s) if on_screen(s.main.0 as f64 + 40.0, s.main.1 as f64 + 10.0) => ((s.main.0 as f64, s.main.1 as f64), s.eq, s.pl),
             _ => {
                 let (sw, sh) = event_loop
                     .primary_monitor()
@@ -415,11 +1176,7 @@ impl ApplicationHandler for App {
                 let stack = (mh + 116 + 232) as f64;
                 let x = ((sw - mw as f64) / 2.0).round();
                 let y = ((sh - stack) / 2.0).max(40.0).round();
-                (
-                    (x, y),
-                    Sub { dx: 0, dy: mh, visible: true },
-                    Sub { dx: 0, dy: mh + 116, visible: true },
-                )
+                ((x, y), Sub { dx: 0, dy: mh, visible: true }, Sub { dx: 0, dy: mh + 116, visible: true })
             }
         };
 
@@ -428,15 +1185,78 @@ impl ApplicationHandler for App {
         self.create(event_loop, Kind::Playlist, origin.0 + pl.dx as f64, origin.1 + pl.dy as f64, pl.visible);
         self.st.eq_visible = eq.visible;
         self.st.pl_visible = pl.visible;
+        if let Some(i) = self.autoplay.take() {
+            self.player.play_index(i);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.wins.is_empty() {
+            return;
+        }
+        self.process_dropped();
+        let now = Instant::now();
+        let playing = self.player.status == Status::Playing;
+        if now >= self.next_tick {
+            self.next_tick = now + Duration::from_millis(if playing { 16 } else { 100 });
+            let before = self.player.pl.current;
+            let changed = self.player.tick(self.st.doubled);
+            if before != self.player.pl.current {
+                self.mark_dirty();
+                if let Some(c) = self.player.pl.current {
+                    self.player.pl.reveal(c, ROWS);
+                }
+            }
+
+            // marquee: webamp moves it one character every 220 ms
+            let title = self.player.display_title();
+            if title != self.marquee_title {
+                self.marquee_title = title;
+                self.marquee_step = 0;
+                self.next_marquee = now + Duration::from_millis(220);
+            } else if now >= self.next_marquee {
+                self.marquee_step += 1;
+                self.next_marquee = now + Duration::from_millis(220);
+            }
+
+            if self.player.status != Status::Stopped && !self.wins[0].touch.slider.is_some_and(|s| s == Slider::Seek) {
+                if let Some(d) = self.player.duration() {
+                    self.st.seek = (self.player.position() / d).clamp(0.0, 1.0) as f32;
+                }
+            }
+            self.wins[0].window.request_redraw();
+            let sec = self.player.position() as i64;
+            if changed || sec != self.last_sec {
+                self.last_sec = sec;
+                self.wins[2].window.request_redraw();
+            }
+            if changed {
+                self.redraw_all();
+            }
+            if self.dirty && now.duration_since(self.last_save) > Duration::from_secs(2) {
+                self.persist();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(&index) = self.ids.get(&id) else { return };
+        let Some(&target) = self.ids.get(&id) else { return };
+        match target {
+            Target::Popup => return self.popup_event(event_loop, event),
+            Target::Info => return self.info_event(event),
+            Target::Skin(_) => {}
+        }
+        let Target::Skin(index) = target else { return };
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.persist();
+                event_loop.exit()
+            }
             WindowEvent::RedrawRequested => self.redraw(index),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.wins[index].window.request_redraw(),
+            WindowEvent::DroppedFile(p) => self.dropped.push(p),
             WindowEvent::Focused(focused) => {
                 self.wins[index].focused = focused;
                 if focused && index == 0 && !self.minimised.is_empty() {
@@ -447,13 +1267,20 @@ impl ApplicationHandler for App {
                 self.redraw_all();
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && self.mods.control_key()
-                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyD)
-                {
-                    self.toggle_double();
+            WindowEvent::KeyboardInput { event, .. } => self.key(event_loop, &event),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64 * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 6.0).clamp(-5.0, 5.0),
+                };
+                match self.wins[index].kind {
+                    Kind::Playlist => {
+                        let max = self.player.pl.entries.len().saturating_sub(ROWS) as i64;
+                        let s = self.player.pl.scroll as i64 - (steps.round() as i64);
+                        self.player.pl.scroll = s.clamp(0, max) as usize;
+                        self.wins[index].window.request_redraw();
+                    }
+                    _ => self.set_volume(self.st.volume + steps as f32 / 100.0),
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -474,38 +1301,292 @@ impl ApplicationHandler for App {
                         self.wins[index].window.request_redraw();
                     }
                 }
+                if kind == Kind::Playlist {
+                    if let Some((m, hover, _)) = self.menu {
+                        let r = m.rect();
+                        let h = if r.contains(x, y) { Some(((y - r.y as f64) / 18.0) as usize) } else { None };
+                        if h != hover {
+                            self.menu = Some((m, h, true));
+                            self.wins[index].window.request_redraw();
+                        } else {
+                            self.menu = Some((m, hover, true));
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } if state == ElementState::Pressed => {
+                self.close_popup();
+                let w = &self.wins[index];
+                let p = w.window.outer_position().unwrap_or_default();
+                let at = PhysicalPosition::new(p.x + w.cursor.0 as i32, p.y + w.cursor.1 as i32);
+                let items = self.main_menu();
+                self.open_popup(event_loop, items, at);
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
-                ElementState::Pressed => {
-                    let z = self.zoom(index);
-                    let cur = self.wins[index].cursor;
-                    let (x, y) = (cur.0 / z, cur.1 / z);
-                    let kind = self.wins[index].kind;
-                    if let Some((b, _)) = buttons(kind).into_iter().find(|(_, r)| r.contains(x, y)) {
-                        self.wins[index].touch = Touch { btn: Some(b), inside: true, slider: None };
-                        self.wins[index].window.request_redraw();
-                    } else if let Some((s, _)) = sliders(kind).into_iter().find(|(_, r)| r.contains(x, y)) {
-                        self.wins[index].touch = Touch { btn: None, inside: false, slider: Some(s) };
-                        self.set_slider(s, x, y);
-                        self.wins[index].window.request_redraw();
-                    } else if y < kind.title_height() as f64 {
-                        self.start_drag(index);
-                    }
-                }
-                ElementState::Released => {
-                    if self.drag.take().is_some() {
-                        self.save_layout();
-                    }
-                    let touch = std::mem::take(&mut self.wins[index].touch);
-                    if let (Some(b), true) = (touch.btn, touch.inside) {
-                        self.activate(event_loop, index, b);
+                ElementState::Pressed => self.left_press(event_loop, index),
+                ElementState::Released => self.left_release(event_loop, index),
+            },
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    fn left_press(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        self.close_popup();
+        let z = self.zoom(index);
+        let cur = self.wins[index].cursor;
+        let (x, y) = (cur.0 / z, cur.1 / z);
+        let kind = self.wins[index].kind;
+
+        // an open playlist menu takes the click first
+        if kind == Kind::Playlist {
+            if let Some((m, _, _)) = self.menu {
+                let r = m.rect();
+                if r.contains(x, y) {
+                    let i = ((y - r.y as f64) / 18.0) as usize;
+                    self.menu = None;
+                    if let Some((act, _, _)) = m.items().get(i).copied() {
+                        self.do_act(event_loop, act);
                     }
                     self.wins[index].window.request_redraw();
-                    if touch.btn.is_some() {
-                        self.redraw_all();
+                    return;
+                }
+                self.menu = None;
+                self.wins[index].window.request_redraw();
+            }
+        }
+
+        if let Some((b, _)) = buttons(kind).into_iter().find(|(_, r)| r.contains(x, y)) {
+            self.wins[index].touch = Touch { btn: Some(b), inside: true, slider: None };
+            if let Some(m) = Menu::from_button(b) {
+                self.menu = Some((m, None, false));
+            }
+            self.wins[index].window.request_redraw();
+        } else if let Some((s, _)) = sliders(kind).into_iter().find(|(_, r)| r.contains(x, y)) {
+            if s == Slider::Seek && self.player.status == Status::Stopped {
+                return;
+            }
+            self.wins[index].touch = Touch { btn: None, inside: false, slider: Some(s) };
+            self.set_slider(s, x, y);
+            self.wins[index].window.request_redraw();
+        } else if kind == Kind::Main && y >= 26.0 && y < 39.0 && x >= 36.0 && x < 100.0 {
+            // clicking the clock flips elapsed / remaining
+            self.set_time_mode(!self.st.remaining);
+        } else if kind == Kind::Main && x >= 24.0 && x < 100.0 && y >= 43.0 && y < 59.0 {
+            self.player.vis.cycle();
+            self.player.vis.clear();
+            self.mark_dirty();
+        } else if kind == Kind::Playlist && self.playlist_row(x, y).is_some() {
+            let i = self.playlist_row(x, y).unwrap();
+            self.click_row(i);
+            let now = Instant::now();
+            if let Some((t, row)) = self.last_click {
+                if row == i && now.duration_since(t) < Duration::from_millis(400) {
+                    self.player.play_index(i);
+                    self.last_click = None;
+                    self.mark_dirty();
+                    self.redraw_all();
+                    return;
+                }
+            }
+            self.last_click = Some((now, i));
+            self.wins[index].window.request_redraw();
+        } else if y < kind.title_height() as f64 {
+            if kind == Kind::Main && self.last_click.map(|(t, r)| r == usize::MAX && t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
+                // double-click on the main title bar: file info, like Winamp
+                self.last_click = None;
+                self.open_info_current(event_loop);
+                return;
+            }
+            if kind == Kind::Main {
+                self.last_click = Some((Instant::now(), usize::MAX));
+            }
+            self.start_drag(index);
+        }
+    }
+
+    fn open_info_current(&mut self, el: &ActiveEventLoop) {
+        if self.player.pl.selected.is_empty() {
+            if let Some(c) = self.player.pl.current {
+                self.player.pl.selected.insert(c);
+            }
+        }
+        self.open_info(el);
+    }
+
+    fn left_release(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        if self.drag.take().is_some() {
+            self.save_layout();
+        }
+        let touch = std::mem::take(&mut self.wins[index].touch);
+        if touch.slider == Some(Slider::Seek) {
+            let f = self.st.seek;
+            self.player.seek_frac(f);
+        }
+        if let (Some(b), true) = (touch.btn, touch.inside) {
+            if Menu::from_button(b).is_none() {
+                self.activate(event_loop, index, b);
+            }
+        }
+        // press-drag-release over a menu entry picks it
+        if let Some((m, Some(h), true)) = self.menu {
+            if self.wins[index].kind == Kind::Playlist {
+                self.menu = None;
+                if let Some((act, _, _)) = m.items().get(h).copied() {
+                    self.do_act(event_loop, act);
+                }
+            }
+        }
+        self.wins[index].window.request_redraw();
+        if touch.btn.is_some() {
+            self.redraw_all();
+        }
+    }
+
+    fn popup_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            // the system hands focus back and forth while the pop-up opens: ignore that
+            WindowEvent::Focused(false) if self.popup.as_ref().is_some_and(|p| p.opened.elapsed() < Duration::from_millis(400)) => {}
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => self.close_popup(),
+            WindowEvent::RedrawRequested => {
+                let colors = Colors {
+                    bg: self.skin.pl_normal_bg,
+                    fg: self.skin.pl_normal,
+                    hot_bg: self.skin.pl_selected_bg,
+                    hot_fg: self.skin.pl_current,
+                    border: 0x808080,
+                };
+                let App { popup, font, .. } = self;
+                let Some(p) = popup else { return };
+                let size = p.window.inner_size();
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+                p.surface.resize(w, h).ok();
+                let mut pixels = vec![0u32; (w.get() * h.get()) as usize];
+                let mut canvas = Canvas::new(&mut pixels, size.width, size.height, p.window.scale_factor());
+                p.draw(&mut canvas, font.as_ref(), &colors);
+                let Ok(mut buffer) = p.surface.buffer_mut() else { return };
+                buffer.copy_from_slice(&pixels);
+                buffer.present().ok();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(p) = &mut self.popup {
+                    let hit = p.item_at(position.y / p.window.scale_factor());
+                    if hit != p.hover {
+                        p.hover = hit;
+                        p.window.request_redraw();
                     }
                 }
-            },
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let cmd = self.popup.as_ref().and_then(|p| p.hover.and_then(|h| p.items[h].cmd));
+                if let Some(cmd) = cmd {
+                    self.close_popup();
+                    self.run_cmd(el, cmd);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(p) = &mut self.popup {
+                    let n = p.items.len();
+                    let step = |cur: Option<usize>, d: i32| {
+                        let mut i = cur.map(|c| c as i32).unwrap_or(if d > 0 { -1 } else { n as i32 });
+                        for _ in 0..n {
+                            i = (i + d).rem_euclid(n as i32);
+                            if p.items[i as usize].cmd.is_some() {
+                                return Some(i as usize);
+                            }
+                        }
+                        cur
+                    };
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => self.close_popup(),
+                        Key::Named(NamedKey::ArrowDown) => {
+                            let h = step(p.hover, 1);
+                            p.hover = h;
+                            p.window.request_redraw();
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            let h = step(p.hover, -1);
+                            p.hover = h;
+                            p.window.request_redraw();
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            let cmd = p.hover.and_then(|h| p.items[h].cmd);
+                            if let Some(cmd) = cmd {
+                                self.close_popup();
+                                self.run_cmd(el, cmd);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn info_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.close_info(),
+            WindowEvent::RedrawRequested => {
+                let App { info, font, .. } = self;
+                let Some(i) = info else { return };
+                let size = i.window.inner_size();
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+                i.surface.resize(w, h).ok();
+                let mut pixels = vec![0u32; (w.get() * h.get()) as usize];
+                let mut canvas = Canvas::new(&mut pixels, size.width, size.height, i.window.scale_factor());
+                i.draw(&mut canvas, font.as_ref(), false);
+                let Ok(mut buffer) = i.surface.buffer_mut() else { return };
+                buffer.copy_from_slice(&pixels);
+                buffer.present().ok();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let Some(i) = &mut self.info else { return };
+                let s = i.window.scale_factor();
+                let cur = self.info_cursor;
+                match i.hit(cur.0 / s, cur.1 / s) {
+                    Some(InfoHit::Field(f)) => {
+                        i.set_focus(f);
+                        i.window.request_redraw();
+                    }
+                    Some(InfoHit::Save) => self.save_info(),
+                    Some(InfoHit::Cancel) => self.close_info(),
+                    None => {}
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => self.info_cursor = (position.x, position.y),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let ctrl = self.mods.control_key() || self.mods.super_key();
+                let shift = self.mods.shift_key();
+                let Some(i) = &mut self.info else { return };
+                let n = dialogs::FIELDS.len();
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => return self.close_info(),
+                    Key::Named(NamedKey::Enter) => return self.save_info(),
+                    Key::Named(NamedKey::Tab) | Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
+                        let back = shift || matches!(event.logical_key, Key::Named(NamedKey::ArrowUp));
+                        let f = if back { (i.focus + n - 1) % n } else { (i.focus + 1) % n };
+                        i.set_focus(f);
+                    }
+                    Key::Named(NamedKey::Backspace) => i.backspace(),
+                    Key::Named(NamedKey::Delete) => i.delete(),
+                    Key::Named(NamedKey::ArrowLeft) => i.move_caret(-1),
+                    Key::Named(NamedKey::ArrowRight) => i.move_caret(1),
+                    Key::Named(NamedKey::Home) => i.home_end(false),
+                    Key::Named(NamedKey::End) => i.home_end(true),
+                    _ => {
+                        if !ctrl {
+                            if let Some(t) = &event.text {
+                                i.insert(t);
+                            }
+                        }
+                    }
+                }
+                i.message = None;
+                i.window.request_redraw();
+            }
             _ => {}
         }
     }
@@ -516,4 +1597,5 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("run");
+    app.persist();
 }

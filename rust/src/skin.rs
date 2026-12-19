@@ -55,29 +55,52 @@ pub struct Skin {
     pub pl_normal: u32,
     pub pl_current: u32,
     pub pl_normal_bg: u32,
+    pub pl_selected_bg: u32,
+    /// viscolor.txt: 24 colours for the spectrum and scope
+    pub vis: [u32; 24],
 }
+
+/// Skins that ship with the app
+pub const BUILTIN: &[(&str, &[u8])] = &[
+    ("Green Dimension V2", include_bytes!("../assets/skins/Green-Dimension-V2.wsz")),
+    ("Mac OS X Aqua", include_bytes!("../assets/skins/MacOSXAqua1-5.wsz")),
+    ("Skinner Atlas", include_bytes!("../assets/skins/Skinner_Atlas.wsz")),
+    ("Topaz Amp", include_bytes!("../assets/skins/TopazAmp1-2.wsz")),
+    ("Vizor", include_bytes!("../assets/skins/Vizor1-01.wsz")),
+    ("XMMS Turquoise", include_bytes!("../assets/skins/XMMS-Turquoise.wsz")),
+    ("Zaxon Remake", include_bytes!("../assets/skins/ZaxonRemake1-0.wsz")),
+];
 
 fn parse_color(v: &str) -> Option<u32> {
     u32::from_str_radix(v.trim().trim_start_matches('#'), 16).ok()
 }
 
-impl Skin {
-    pub fn load(wsz: &[u8]) -> Skin {
-        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
-        if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(wsz)) {
-            for i in 0..zip.len() {
-                if let Ok(mut f) = zip.by_index(i) {
-                    let name = f.name().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-                    let mut data = Vec::new();
-                    if f.read_to_end(&mut data).is_ok() {
-                        files.insert(name, data);
-                    }
+fn read_zip(wsz: &[u8]) -> HashMap<String, Vec<u8>> {
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(wsz)) {
+        for i in 0..zip.len() {
+            if let Ok(mut f) = zip.by_index(i) {
+                let name = f.name().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+                let mut data = Vec::new();
+                if f.read_to_end(&mut data).is_ok() {
+                    files.insert(name, data);
                 }
             }
         }
+    }
+    files
+}
+
+impl Skin {
+    /// Loads a skin. Whatever the skin does not provide comes from the built-in classic one.
+    pub fn load(user: Option<&[u8]>) -> Skin {
+        let mut files = read_zip(include_bytes!("../assets/base-2.91.wsz"));
+        if let Some(u) = user {
+            files.extend(read_zip(u));
+        }
         let sheet = |name: &str| files.get(name).map(|b| Sheet::decode(b)).unwrap_or_else(Sheet::empty);
 
-        let (mut normal, mut current, mut bg) = (0x00ff00, 0xffffff, 0x000000);
+        let (mut normal, mut current, mut bg, mut sel) = (0x00ff00, 0xffffff, 0x000000, 0x0000ff);
         if let Some(txt) = files.get("pledit.txt") {
             for line in String::from_utf8_lossy(txt).lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -85,11 +108,24 @@ impl Skin {
                         "normal" => &mut normal,
                         "current" => &mut current,
                         "normalbg" => &mut bg,
+                        "selectedbg" => &mut sel,
                         _ => continue,
                     };
                     if let Some(c) = parse_color(v) {
                         *target = c;
                     }
+                }
+            }
+        }
+
+        let mut vis = [0u32; 24];
+        if let Some(txt) = files.get("viscolor.txt") {
+            let mut i = 0;
+            for line in String::from_utf8_lossy(txt).lines() {
+                let nums: Vec<u32> = line.split("//").next().unwrap_or("").split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                if nums.len() >= 3 && i < 24 {
+                    vis[i] = nums[0] << 16 | nums[1] << 8 | nums[2];
+                    i += 1;
                 }
             }
         }
@@ -111,6 +147,8 @@ impl Skin {
             pl_normal: normal,
             pl_current: current,
             pl_normal_bg: bg,
+            pl_selected_bg: sel,
+            vis,
         }
     }
 }
