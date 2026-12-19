@@ -2,7 +2,6 @@ const fs = require('fs')
 const path = require('path')
 const { Readable } = require('stream')
 const mime = require('mime-types')
-const { app } = require('electron')
 
 const rootDir = path.resolve(__dirname, '../..')
 
@@ -12,8 +11,6 @@ const rootDir = path.resolve(__dirname, '../..')
  * Use with `protocol.handle('file', ...)`.
  */
 function createFileProtocolHandler() {
-  const isDev = !app.isPackaged
-
   // Content security policy
   const cspSrc = [
     "default-src 'none'",
@@ -26,10 +23,6 @@ function createFileProtocolHandler() {
     // Webamp loads skins and tracks through XHR/fetch
     "connect-src 'self' blob:",
   ]
-
-  if (isDev) {
-    cspSrc.push("connect-src 'self' blob: ws://127.0.0.1:54439")
-  }
 
   return async function (request) {
     const urlPath = decodeURIComponent(new URL(request.url).pathname)

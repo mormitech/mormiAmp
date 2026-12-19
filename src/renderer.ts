@@ -213,6 +213,24 @@ function droppedPaths(dt: DataTransfer): string[] {
   return list.filter((l) => AUDIO_OR_SKIN.test(l))
 }
 
+// Webamp only gets File objects without a path. Remember where files came from
+// (by file name) so the File Info dialog can read and edit the real file.
+const filePaths = new Map<string, string>()
+
+function rememberFiles(files: FileList | null | undefined) {
+  if (!files) return
+  for (const file of Array.from(files)) {
+    const filePath = window.getPathForFile(file)
+    if (filePath) filePaths.set(file.name, filePath)
+  }
+}
+
+document.addEventListener('drop', (e) => rememberFiles(e.dataTransfer && e.dataTransfer.files), true)
+document.addEventListener('change', (e) => {
+  const input = e.target as HTMLInputElement
+  if (input && input.type === 'file') rememberFiles(input.files)
+}, true)
+
 document.addEventListener('drop', async (e) => {
   const dt = e.dataTransfer
   if (!dt || dt.files.length > 0) return // real files: Webamp handles them
@@ -223,7 +241,9 @@ document.addEventListener('drop', async (e) => {
 
   for (const p of paths) {
     try {
-      const { name, data } = await window.readDroppedFile(p)
+      const { name, path: filePath, data } = await window.readDroppedFile(p)
+      filePaths.set(name.replace(/\.[^.]+$/, ''), filePath)
+      filePaths.set(name, filePath)
       webamp.appendTracks([{ blob: new Blob([data as unknown as BlobPart]), defaultName: name.replace(/\.[^.]+$/, '') }])
     } catch (err) {
       console.error('Could not load dropped file', p, err)
@@ -236,3 +256,32 @@ document.addEventListener('dragover', (e) => {
   if (e.dataTransfer && e.dataTransfer.dropEffect !== 'copy') e.dataTransfer.dropEffect = 'copy'
   e.preventDefault()
 }, true)
+
+
+// --- File info (double-click on the title) -----------------------------------
+
+async function showFileInfo() {
+  const state = (webamp as any).store.getState()
+  const id = state.playlist.currentTrack
+  const track = id != null ? state.tracks[id] : null
+  if (!track) return
+
+  const saved = await window.openFileInfo({
+    name: track.defaultName || track.title,
+    path: (track.defaultName && filePaths.get(track.defaultName)) || undefined,
+    url: track.url,
+    fallback: { title: track.title, artist: track.artist, album: track.album, kbps: track.kbps, khz: track.khz },
+  })
+
+  // Show the edited tag in the player right away
+  if (saved) {
+    ;(webamp as any).store.dispatch({ type: 'SET_MEDIA_TAGS', id, ...saved })
+  }
+}
+
+document.addEventListener('dblclick', (e) => {
+  const target = e.target as Element | null
+  if (target && target.closest && target.closest('#marquee')) {
+    showFileInfo()
+  }
+})

@@ -1,4 +1,4 @@
-const { ipcRenderer, contextBridge } = require("electron");
+const { ipcRenderer, contextBridge, webUtils } = require("electron");
 
 /**
  * Electron API wrappers passed to the renderer
@@ -14,6 +14,18 @@ contextBridge.exposeInMainWorld("minimizeElectronWindow", function () {
 
 contextBridge.exposeInMainWorld("closeElectronWindow", function () {
   ipcRenderer.send("close");
+});
+
+contextBridge.exposeInMainWorld("openFileInfo", function (payload) {
+  return ipcRenderer.invoke("openFileInfo", payload);
+});
+
+contextBridge.exposeInMainWorld("getPathForFile", function (file) {
+  try {
+    return webUtils.getPathForFile(file);
+  } catch (e) {
+    return "";
+  }
 });
 
 contextBridge.exposeInMainWorld("readDroppedFile", function (pathOrUrl) {

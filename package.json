@@ -20,7 +20,9 @@
   "author": "Jakub Duras <jakub@duras.me>",
   "license": "MIT",
   "dependencies": {
-    "mime-types": "^3.0.2"
+    "mime-types": "^3.0.2",
+    "music-metadata": "^13.6.1",
+    "node-id3": "^0.2.9"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

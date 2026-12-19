@@ -3,6 +3,7 @@ const path = require("path");
 const url = require("url");
 
 const { setupUpdateUi } = require("./src/node/updater-ui.js");
+const { init: initFileInfo } = require("./src/node/fileinfo.js");
 const createFileProtocolHandler = require("./src/node/protocol.js");
 
 const {
@@ -76,8 +77,10 @@ function createWindow() {
     if (!path.isAbsolute(filePath) || !DROPPABLE.test(filePath)) {
       throw new Error("Not a supported audio or skin file: " + filePath);
     }
-    return { name: path.basename(filePath), data: await fs.promises.readFile(filePath) };
+    return { name: path.basename(filePath), path: filePath, data: await fs.promises.readFile(filePath) };
   });
+
+  initFileInfo(() => mainWindow);
 
   ipcMain.on("minimize", () => mainWindow.minimize());
   ipcMain.on("close", () => mainWindow.close());

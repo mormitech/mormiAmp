@@ -5,7 +5,9 @@ declare global {
         minimizeElectronWindow: () => void
         closeElectronWindow: () => void
         setupRendered: () => void
-        readDroppedFile: (pathOrUrl: string) => Promise<{ name: string, data: Uint8Array }>
+        openFileInfo: (payload: { name?: string, path?: string, url?: string, fallback?: object }) => Promise<{ title: string, artist: string, album: string } | null>
+        getPathForFile: (file: File) => string
+        readDroppedFile: (pathOrUrl: string) => Promise<{ name: string, path: string, data: Uint8Array }>
         setContentBounds: (rect: { x: number, y: number, width: number, height: number }) => Promise<void>
         webampOnTrackDidChange: (track: Track) => void
         webampPlay: () => void

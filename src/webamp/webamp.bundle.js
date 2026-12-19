@@ -1713,6 +1713,7 @@ function fetchMediaTags(file, id) {
         id
       });
     } catch (e) {
+      console.error("Reading media tags failed", e);
       dispatch({
         type: actionTypes["v" /* MEDIA_TAG_REQUEST_FAILED */],
         id
@@ -40042,11 +40043,14 @@ __webpack_require__.r(__webpack_exports__);
 
 
 
+// mormiAmp: used by the file info dialog
+window.mormiMusicMetadata = music_metadata_browser__WEBPACK_IMPORTED_MODULE_2__;
 class Winamp extends _webampLazy__WEBPACK_IMPORTED_MODULE_3__["default"] {
   constructor(options) {
     super(_babel_runtime_helpers_objectSpread__WEBPACK_IMPORTED_MODULE_0___default()({}, options, {
       requireJSZip: () => jszip__WEBPACK_IMPORTED_MODULE_1___default.a,
-      requireMusicMetadata: () => music_metadata_browser__WEBPACK_IMPORTED_MODULE_2___default.a
+      // mormiAmp: the module has named exports only, there is no default export
+      requireMusicMetadata: () => music_metadata_browser__WEBPACK_IMPORTED_MODULE_2__
     }));
   }
 
