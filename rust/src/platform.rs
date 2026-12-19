@@ -4,11 +4,17 @@
 
 use winit::window::{Window, WindowAttributes};
 
-use crate::draw::Kind;
+use crate::ui::Kind;
 
 /// Attributes applied before the window is created.
 #[allow(unused_variables, unused_mut)]
 pub fn auxiliary_attributes(mut attrs: WindowAttributes, kind: Kind, main: Option<&Window>) -> WindowAttributes {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        // Winamp windows have no drop shadow; it would also smear across docked neighbours.
+        attrs = attrs.with_has_shadow(false);
+    }
     if kind == Kind::Main {
         return attrs;
     }

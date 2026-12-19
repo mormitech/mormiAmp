@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 winit = "0.30"
 softbuffer = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["bmp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
