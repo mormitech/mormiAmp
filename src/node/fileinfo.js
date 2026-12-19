@@ -126,6 +126,9 @@ function removeId3v1(filePath) {
 
 function resolveTrackPath(payload) {
   if (payload.path) return payload.path
+  if (payload.url && payload.url.startsWith('mormiamp-file:')) {
+    return decodeURIComponent(new URL(payload.url).pathname.slice(1))
+  }
   // Bundled tracks are plain relative URLs like ./mp3/llama-2.91.mp3
   if (payload.url && !/^(blob|data|https?):/.test(payload.url)) {
     const pathname = decodeURIComponent(new URL(payload.url, 'file:///dist/index.html').pathname)

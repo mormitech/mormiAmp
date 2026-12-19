@@ -5,6 +5,7 @@ const url = require("url");
 const { setupUpdateUi } = require("./src/node/updater-ui.js");
 const { init: initFileInfo } = require("./src/node/fileinfo.js");
 const createFileProtocolHandler = require("./src/node/protocol.js");
+const { createLocalMediaHandler } = createFileProtocolHandler;
 
 const {
   app,
@@ -16,6 +17,31 @@ const {
 } = require("electron");
 
 
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "mormiamp-file",
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
+  },
+]);
+
+// User settings (window layout, skin, playlist, ...) live in the user data folder
+const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
+
+ipcMain.on("loadSettings", (event) => {
+  try {
+    event.returnValue = JSON.parse(fs.readFileSync(settingsFile(), "utf8"));
+  } catch (e) {
+    event.returnValue = null;
+  }
+});
+
+ipcMain.handle("saveSettings", async (_, settings) => {
+  const file = settingsFile();
+  const tmp = file + ".tmp";
+  await fs.promises.writeFile(tmp, JSON.stringify(settings));
+  await fs.promises.rename(tmp, file);
+});
+
 // Keep a global reference of the window object, if you don't, the window will
 // be closed automatically when the JavaScript object is garbage collected.
 let mainWindow;
@@ -23,6 +49,7 @@ let mainWindow;
 function createWindow() {
   setupUpdateUi(() => mainWindow);
   protocol.handle("file", createFileProtocolHandler());
+  protocol.handle("mormiamp-file", createLocalMediaHandler());
 
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
 

@@ -4,16 +4,38 @@ import Webamp from './webamp/webamp.bundle.js'
 
 const DEFAULT_DOCUMENT_TITLE = document.title
 
+// Where files came from, by file name (see rememberFiles below)
+const filePaths = new Map<string, string>()
+
+// --- Saved settings ------------------------------------------------------------
+// Layout, skin, volume, EQ, double size, shown/hidden windows and the playlist
+// (as file paths) are saved to the user data folder and restored on the next start.
+
+const saved = window.loadSettings()
+
+const mediaUrl = (filePath: string) => 'mormiamp-file://local/' + encodeURIComponent(filePath)
+const baseName = (filePath: string) => filePath.split(/[\\/]/).pop() || filePath
+const pathFromMediaUrl = (url: string | undefined) =>
+  url && url.startsWith('mormiamp-file:') ? decodeURIComponent(new URL(url).pathname.slice(1)) : undefined
+
+const INTRO_TRACK = {
+  metaData: {
+    artist: 'DJ Mike Llama',
+    title: 'Llama Whippin\' Intro',
+  },
+  url: './mp3/llama-2.91.mp3'
+}
+
+const initialTracks = saved && Array.isArray(saved.tracks)
+  ? saved.tracks.map((t: { path?: string, bundled?: boolean }) => {
+    if (t.bundled) return INTRO_TRACK
+    filePaths.set(baseName(t.path as string), t.path as string)
+    return { url: mediaUrl(t.path as string), defaultName: baseName(t.path as string) }
+  })
+  : [INTRO_TRACK]
+
 const webamp = new Webamp({
-  initialTracks: [
-    {
-      metaData: {
-        artist: 'DJ Mike Llama',
-        title: 'Llama Whippin\' Intro',
-      },
-      url: './mp3/llama-2.91.mp3'
-    }
-  ],
+  initialTracks,
   initialSkin: {
     url: './skins/base-2.91.wsz'
   },
@@ -53,9 +75,14 @@ webamp.onTrackDidChange(track => {
 })
 
 // Render after the skin has loaded.
-webamp.renderWhenReady(document.getElementById('app')).then(
-  () => window.setupRendered()
-)
+webamp.renderWhenReady(document.getElementById('app')).then(() => {
+  restoreSettings()
+  window.setupRendered()
+  startSavingSettings()
+  // Only now show the window (it stays hidden until the first content bounds arrive)
+  trackingEnabled = true
+  scheduleContentBoundsUpdate()
+})
 
 // Expose some webamp API on the window for the main process
 window.webampPlay = function () {
@@ -100,6 +127,7 @@ document.head.appendChild(virtualStyle)
 
 let lastBounds = ''
 let updateScheduled = false
+let trackingEnabled = false
 // While a window is being dragged or resized the OS window covers the whole virtual
 // screen, so that the drag itself needs no OS window resizing (which stutters).
 let dragging = false
@@ -135,7 +163,7 @@ function contentBounds() {
 
 async function updateContentBounds() {
   updateScheduled = false
-  if (dragging) return
+  if (dragging || !trackingEnabled) return
   const bounds = contentBounds()
   if (!bounds) return
   const key = JSON.stringify(bounds)
@@ -215,8 +243,6 @@ function droppedPaths(dt: DataTransfer): string[] {
 
 // Webamp only gets File objects without a path. Remember where files came from
 // (by file name) so the File Info dialog can read and edit the real file.
-const filePaths = new Map<string, string>()
-
 function rememberFiles(files: FileList | null | undefined) {
   if (!files) return
   for (const file of Array.from(files)) {
@@ -285,3 +311,74 @@ document.addEventListener('dblclick', (e) => {
     showFileInfo()
   }
 })
+
+// --- Restoring and saving settings ---------------------------------------------
+
+function restoreSettings() {
+  if (!saved || !saved.state) return
+  try {
+    const store = (webamp as any).store
+    ;(webamp as any).__loadSerializedState(saved.state)
+    // Select the track that was current (without playing it)
+    const order = store.getState().playlist.trackOrder
+    const id = order[saved.currentIndex]
+    if (id != null) store.dispatch({ type: 'BUFFER_TRACK', id })
+  } catch (err) {
+    console.error('Could not restore the saved settings', err)
+  }
+}
+
+function snapshot() {
+  const webampAny = webamp as any
+  const state = webampAny.store.getState()
+  const serialized = webampAny.__getSerializedState()
+
+  const tracks = state.playlist.trackOrder
+    .map((id: number) => {
+      const t = state.tracks[id]
+      if (!t) return null
+      if (t.url && t.url.startsWith('./')) return { bundled: true }
+      const path = (t.defaultName && filePaths.get(t.defaultName)) || pathFromMediaUrl(t.url)
+      return path ? { path } : null
+    })
+    .filter(Boolean)
+
+  const currentIndex = state.playlist.trackOrder.indexOf(state.playlist.currentTrack)
+  return { serialized, tracks, currentIndex }
+}
+
+function startSavingSettings() {
+  const webampAny = webamp as any
+  let lastKey = ''
+  let lastSkin: unknown
+  let timeout: number | undefined
+
+  const check = () => {
+    const { serialized, tracks, currentIndex } = snapshot()
+    // Everything except the (big) skin images and the constantly changing marquee step
+    const display = {
+      ...serialized.display,
+      skinImages: null, skinCursors: null, skinRegion: null,
+      skinGenLetterWidths: null, skinColors: null, skinPlaylistStyle: null,
+      marqueeStep: 0,
+    }
+    const key = JSON.stringify({ ...serialized, display, tracks, currentIndex })
+    const skinChanged = serialized.display.skinImages !== lastSkin
+    if (key === lastKey && !skinChanged) return
+    lastKey = key
+    lastSkin = serialized.display.skinImages
+
+    clearTimeout(timeout)
+    timeout = window.setTimeout(() => {
+      const latest = snapshot()
+      window.saveSettings({
+        version: 1,
+        state: latest.serialized,
+        tracks: latest.tracks,
+        currentIndex: latest.currentIndex,
+      })
+    }, 600)
+  }
+
+  webampAny.__onStateChange(check)
+}

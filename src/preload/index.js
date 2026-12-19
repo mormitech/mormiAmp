@@ -16,6 +16,14 @@ contextBridge.exposeInMainWorld("closeElectronWindow", function () {
   ipcRenderer.send("close");
 });
 
+contextBridge.exposeInMainWorld("loadSettings", function () {
+  return ipcRenderer.sendSync("loadSettings");
+});
+
+contextBridge.exposeInMainWorld("saveSettings", function (settings) {
+  return ipcRenderer.invoke("saveSettings", settings);
+});
+
 contextBridge.exposeInMainWorld("openFileInfo", function (payload) {
   return ipcRenderer.invoke("openFileInfo", payload);
 });
