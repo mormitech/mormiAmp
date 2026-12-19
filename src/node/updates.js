@@ -1,11 +1,10 @@
 const { autoUpdater } = require('electron-updater')
 const log = require('electron-log')
 const electron = require('electron')
-const isDev = require('electron-is-dev')
-const htmlToText = require('html-to-text')
+const { convert } = require('html-to-text')
 
 function checkForUpdatesAndNotify() {
-  if (isDev) {
+  if (!electron.app.isPackaged) {
     console.warn('Updates are not checked in dev mode')
     return
   }
@@ -17,6 +16,10 @@ function checkForUpdatesAndNotify() {
 
   autoUpdater.on('update-available', (info) => {
     log.info('Got info about update available', info)
+    const notes = Array.isArray(info.releaseNotes)
+      ? info.releaseNotes.reduce((acc, n) => acc + n.version + '<hr>' + n.note, '')
+      : String(info.releaseNotes || '')
+
     electron.dialog.showMessageBox({
       type: 'none',
       buttons: ['Open', 'Cancel'],
@@ -25,13 +28,10 @@ function checkForUpdatesAndNotify() {
         `There is a new version ${info.version}.`,
         ` Would you like to open the download page?`,
       ].join(''),
-      detail: htmlToText.fromString(
-        info.releaseNotes.reduce((acc, n) => acc + n.version + '<hr>' + n.note, ''),
-        { singleNewLineParagraphs: true }
-      ),
+      detail: convert(notes, { wordwrap: false }),
       noLink: true,
-    }, (choice) => {
-      if (choice === 0) {
+    }).then(({ response }) => {
+      if (response === 0) {
         electron.shell.openExternal('https://desktop.webamp.org')
       }
     })

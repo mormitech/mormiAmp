@@ -1,9 +1,8 @@
-const isDev = require("electron-is-dev");
 const path = require("path");
 const url = require("url");
 
 const checkForUpdatesAndNotify = require("./src/node/updates.js");
-const interceptStreamProtocol = require("./src/node/protocol.js");
+const createFileProtocolHandler = require("./src/node/protocol.js");
 
 const {
   app,
@@ -14,24 +13,13 @@ const {
   BrowserWindow,
 } = require("electron");
 
-if (isDev) {
-  require("electron-debug")({ devToolsMode: "detach" });
-}
 
 // Keep a global reference of the window object, if you don't, the window will
 // be closed automatically when the JavaScript object is garbage collected.
 let mainWindow;
 
 function createWindow() {
-  protocol.interceptStreamProtocol(
-    "file",
-    interceptStreamProtocol(),
-    (error) => {
-      if (error) {
-        console.error("Failed to register protocol");
-      }
-    }
-  );
+  protocol.handle("file", createFileProtocolHandler());
 
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
 
@@ -83,6 +71,9 @@ function createWindow() {
   // and show window once it's ready (to prevent flashing)
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
+    if (!app.isPackaged) {
+      mainWindow.webContents.openDevTools({ mode: "detach" });
+    }
     checkForUpdatesAndNotify();
   });
 
@@ -114,18 +105,18 @@ app.on("web-contents-created", (event, contents) => {
   // Prevent new window creation for security reasons
   // and open the URLs in the default browser instead
   // See https://github.com/electron/electron/blob/master/docs/tutorial/security.md#14-disable-or-limit-creation-of-new-windows
-  contents.on("new-window", (event, navigationUrl) => {
-    const parsedUrl = url.parse(navigationUrl);
+  contents.setWindowOpenHandler(({ url: targetUrl }) => {
+    const parsedUrl = new URL(targetUrl);
 
     if (
       parsedUrl.protocol === "file:" ||
       parsedUrl.protocol === "chrome-devtools:"
     ) {
-      return;
+      return { action: "deny" };
     }
 
-    event.preventDefault();
-    shell.openExternal(navigationUrl);
+    shell.openExternal(targetUrl);
+    return { action: "deny" };
   });
 });
 
