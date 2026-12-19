@@ -59,7 +59,7 @@ Caused by the disabled hardware acceleration on the Linux. The reason is [issues
 
 ### Prerequisites
 
-Make sure you have latest [node.js](https://nodejs.org/en/) and [yarn](https://yarnpkg.com/lang/en/).
+Make sure you have latest [node.js](https://nodejs.org/en/) .
 
 ### Installing
 
@@ -68,11 +68,11 @@ Clone this repository, install dependencies and run the start script:
 ```
 git clone https://github.com/durasj/webamp-desktop.git
 cd webamp-desktop
-yarn install
-yarn start
+npm install
+npm start
 ```
 
-After the build has completed, you should see one window with the app and one with developer tools. To try some changes, you can: change the code in the `./src` dir, close the current window and run the `yarn start` again.
+After the build has completed, you should see one window with the app and one with developer tools. To try some changes, you can: change the code in the `./src` dir, close the current window and run the `npm start` again.
 
 ## Kudos
 
