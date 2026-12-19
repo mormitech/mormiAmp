@@ -82,3 +82,13 @@ Thumbar icons on Windows by [Smashicons](https://smashicons.com).
 
 ## Disclaimer
 Not affiliated with the [Winamp](http://www.winamp.com/). All product names, logos, and brands are property of their respective owners.
+## Releases and versioning
+
+Versions follow [semver](https://semver.org). To cut a release:
+
+```
+npm version minor   # or patch / major / prerelease; updates package.json and creates the vX.Y.Z tag
+git push origin master --follow-tags
+```
+
+Pushing a `v*` tag makes GitHub Actions build macOS (x64 + arm64), Windows and Linux installers and publish them as a GitHub release (tags with a `-` suffix, like `v0.5.0-beta.1`, become pre-releases).
