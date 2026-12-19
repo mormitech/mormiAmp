@@ -5,6 +5,7 @@ declare global {
         minimizeElectronWindow: () => void
         closeElectronWindow: () => void
         setupRendered: () => void
+        setContentBounds: (rect: { x: number, y: number, width: number, height: number }) => Promise<void>
         webampOnTrackDidChange: (track: Track) => void
         webampPlay: () => void
         webampPause: () => void

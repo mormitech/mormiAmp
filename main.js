@@ -44,6 +44,28 @@ function createWindow() {
     },
   });
 
+  // The window starts as large as the work area so Webamp lays itself out (and
+  // centers its windows) on the whole screen. The renderer then keeps the OS window
+  // shrunk to just the Webamp windows (plus margin) and scrolls its virtual
+  // screen-sized page so that page coordinates stay equal to screen coordinates.
+  let origin = null;
+  ipcMain.handle("setContentBounds", (_, rect) => {
+    if (!mainWindow) return;
+    if (!origin) {
+      const { x, y } = mainWindow.getBounds();
+      origin = { x, y };
+    }
+    mainWindow.setBounds({
+      x: origin.x + Math.round(rect.x),
+      y: origin.y + Math.round(rect.y),
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(rect.height)),
+    });
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  });
+
   ipcMain.on("minimize", () => mainWindow.minimize());
   ipcMain.on("close", () => mainWindow.close());
   ipcMain.on("setThumbnailClip", (_, clip) => mainWindow.setThumbnailClip(clip));
@@ -71,7 +93,10 @@ function createWindow() {
 
   // and show window once it's ready (to prevent flashing)
   mainWindow.once("ready-to-show", () => {
-    mainWindow.show();
+    // Normally shown by the first "setContentBounds"; this is just a safety net
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isVisible()) mainWindow.show();
+    }, 5000);
     if (!app.isPackaged) {
       mainWindow.webContents.openDevTools({ mode: "detach" });
     }

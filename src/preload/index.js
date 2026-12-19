@@ -16,6 +16,10 @@ contextBridge.exposeInMainWorld("closeElectronWindow", function () {
   ipcRenderer.send("close");
 });
 
+contextBridge.exposeInMainWorld("setContentBounds", function (rect) {
+  return ipcRenderer.invoke("setContentBounds", rect);
+});
+
 contextBridge.exposeInMainWorld("setupRendered", function () {
   const setIgnore = (should) => ipcRenderer.send("ignoreMouseEvents", should);
   const setThumbnailClip = (clip) => ipcRenderer.send("setThumbnailClip", clip);

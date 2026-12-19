@@ -705,9 +705,12 @@ function adjustVolume(volumeDiff) {
 function scrollVolume(e) {
   e.preventDefault();
   return (dispatch, getState) => {
-    const currentVolume = getState().media.volume; // Using pixels as percentage difference here is a bit arbirary, but... oh well.
+    const currentVolume = getState().media.volume;
+    // mormiAmp: deltaY is in pixels (about 100 per mouse wheel notch) and is negative when
+    // scrolling up. Scale it to a few percent per notch and invert it so up raises the volume.
 
-    return dispatch(setVolume(currentVolume + e.deltaY));
+    const step = Object(utils["d" /* clamp */])(e.deltaY / 20, -5, 5);
+    return dispatch(setVolume(currentVolume - step));
   };
 }
 function setBalance(balance) {
@@ -13266,13 +13269,13 @@ class ResizeTarget extends react__WEBPACK_IMPORTED_MODULE_4___default.a.Componen
             height = _this$props$currentSi[1];
 
       const mouseStart = {
-        x: e.clientX,
-        y: e.clientY
+        x: e.pageX,
+        y: e.pageY
       };
 
       const handleMove = ee => {
-        const x = ee.clientX - mouseStart.x;
-        const y = ee.clientY - mouseStart.y;
+        const x = ee.pageX - mouseStart.x;
+        const y = ee.pageY - mouseStart.y;
         const newWidth = Math.max(0, width + Math.round(x / _constants__WEBPACK_IMPORTED_MODULE_5__[/* WINDOW_RESIZE_SEGMENT_WIDTH */ "o"]));
         const newHeight = this.props.widthOnly ? width : Math.max(0, height + Math.round(y / _constants__WEBPACK_IMPORTED_MODULE_5__[/* WINDOW_RESIZE_SEGMENT_HEIGHT */ "n"]));
         const newSize = [newWidth, newHeight];
@@ -18401,16 +18404,16 @@ class WindowManager_WindowManager extends react_default.a.Component {
             stationary = _this$movingAndStatio2[1];
 
       const mouseStart = {
-        x: e.clientX,
-        y: e.clientY
+        x: e.pageX,
+        y: e.pageY
       };
       const browserWindowSize = this.props.browserWindowSize;
       const box = snapUtils["c" /* boundingBox */](moving);
 
       const handleMouseMove = ee => {
         const proposedDiff = {
-          x: ee.clientX - mouseStart.x,
-          y: ee.clientY - mouseStart.y
+          x: ee.pageX - mouseStart.x,
+          y: ee.pageY - mouseStart.y
         };
         const proposedWindows = moving.map(node => objectSpread_default()({}, node, snapUtils["a" /* applyDiff */](node, proposedDiff)));
 
@@ -28080,6 +28083,14 @@ function bindHotkeys(dispatch) {
       }
     } else {
       switch (e.keyCode) {
+        case 8: // backspace (the "delete" key on Mac keyboards)
+
+        case 46:
+          // Delete: remove the selected playlist tracks (mormiAmp)
+          dispatch(Object(actionCreators["D" /* removeSelectedTracks */])());
+          e.preventDefault();
+          break;
+
         case 37:
           // left arrow
           dispatch(Object(actionCreators["L" /* seekBackward */])(5));
