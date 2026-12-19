@@ -15,8 +15,8 @@
     "pack:mac": "electron-builder -m --x64",
     "dist": "npm run build && electron-builder --x64"
   },
-  "homepage": "https://github.com/durasj/webamp-desktop",
-  "repository": "https://github.com/durasj/webamp-desktop",
+  "homepage": "https://github.com/mormitech/mormiAmp",
+  "repository": "https://github.com/mormitech/mormiAmp",
   "author": "Jakub Duras <jakub@duras.me>",
   "license": "MIT",
   "dependencies": {
@@ -60,7 +60,7 @@
       "target": "default"
     },
     "win": {
-      "target": "nsis-web"
+      "target": "nsis"
     },
     "linux": {
       "target": [
@@ -71,7 +71,8 @@
     },
     "publish": {
       "provider": "github",
-      "owner": "durasj",
+      "owner": "mormitech",
+      "repo": "mormiAmp",
       "releaseType": "draft"
     }
   },

@@ -32,7 +32,7 @@ function checkForUpdatesAndNotify() {
       noLink: true,
     }).then(({ response }) => {
       if (response === 0) {
-        electron.shell.openExternal('https://desktop.webamp.org')
+        electron.shell.openExternal('https://github.com/mormitech/mormiAmp/releases')
       }
     })
   })
