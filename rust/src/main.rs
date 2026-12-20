@@ -19,6 +19,7 @@ mod playlist;
 mod skin;
 mod spline;
 mod ui;
+mod updater;
 mod vis;
 
 use std::{
@@ -114,6 +115,8 @@ struct App {
     info_cursor: (f64, f64),
     /// files given on the command line start playing
     autoplay: Option<usize>,
+    update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
+    update_pending: Option<updater::Release>,
 }
 
 impl App {
@@ -175,6 +178,8 @@ impl App {
             last_save: Instant::now(),
             info_cursor: (0.0, 0.0),
             autoplay: None,
+            update_rx: None,
+            update_pending: None,
         };
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         if !args.is_empty() {
@@ -645,6 +650,13 @@ impl App {
                 self.mark_dirty();
             }
             Cmd::FileInfo => self.open_info_current(el),
+            Cmd::CheckUpdates => {
+                if self.update_rx.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    updater::check(tx);
+                    self.update_rx = Some(rx);
+                }
+            }
             Cmd::SortTitle => {
                 self.player.pl.sort();
                 self.after_list_change();
@@ -847,9 +859,63 @@ impl App {
             Item::sep(),
             Item::new("File info...", Cmd::FileInfo).hint("Alt+3"),
             Item::sep(),
+            Item::new("Check for updates...", Cmd::CheckUpdates),
             Item::new("Exit", Cmd::Exit),
         ])
         .collect()
+    }
+
+    fn update_dialog(&self, level: rfd::MessageLevel, text: &str, buttons: rfd::MessageButtons) -> bool {
+        let r = rfd::MessageDialog::new()
+            .set_level(level)
+            .set_title("mormiAmp")
+            .set_description(text)
+            .set_buttons(buttons)
+            .show();
+        matches!(r, rfd::MessageDialogResult::Yes | rfd::MessageDialogResult::Ok)
+    }
+
+    /// Handles answers of the background update check / download (user-initiated only).
+    fn poll_updates(&mut self, el: &ActiveEventLoop) {
+        let Some(rx) = &self.update_rx else { return };
+        let Ok(msg) = rx.try_recv() else { return };
+        self.update_rx = None;
+        use rfd::{MessageButtons as B, MessageLevel as L};
+        match msg {
+            updater::Msg::UpToDate => {
+                self.update_dialog(L::Info, &format!("mormiAmp {} is the latest version.", updater::VERSION), B::Ok);
+            }
+            updater::Msg::Failed(e) => {
+                self.update_dialog(L::Error, &format!("Update failed: {e}"), B::Ok);
+            }
+            updater::Msg::Available(rel) => {
+                let notes: String = rel.notes.trim().chars().take(1200).collect();
+                let head = format!("mormiAmp {} is available (you have {}).\n\n{notes}\n\n", rel.version, updater::VERSION);
+                if rel.asset.is_some() && rel.sums_url.is_some() && updater::can_install() {
+                    if self.update_dialog(L::Info, &format!("{head}Download and install it now? The app restarts."), B::YesNo) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        updater::download(&rel, tx);
+                        self.update_rx = Some(rx);
+                        self.update_pending = Some(rel);
+                    }
+                } else if self.update_dialog(L::Info, &format!("{head}Open the release page to download it?"), B::YesNo) {
+                    updater::open_page(&rel.page);
+                }
+            }
+            updater::Msg::Downloaded(pkg) => {
+                self.update_pending = None;
+                match updater::install(&pkg) {
+                    Ok(()) => {
+                        self.persist();
+                        el.exit();
+                    }
+                    Err(e) => {
+                        self.update_dialog(L::Error, &format!("Could not install the update: {e}"), B::Ok);
+                    }
+                }
+            }
+        }
+        self.release_input();
     }
 
     fn open_info(&mut self, el: &ActiveEventLoop) {
@@ -1194,6 +1260,7 @@ impl ApplicationHandler for App {
         if self.wins.is_empty() {
             return;
         }
+        self.poll_updates(event_loop);
         self.process_dropped();
         let now = Instant::now();
         let playing = self.player.status == Status::Playing;
