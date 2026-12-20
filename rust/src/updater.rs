@@ -1,5 +1,5 @@
 //! "Check for updates", started only by the user (the app never contacts GitHub on its own).
-//! Looks for the newest `native-v*` release of the repository, downloads the package for this
+//! Looks for the newest `v*` release of the repository, downloads the package for this
 //! platform, verifies it against SHA256SUMS.txt and swaps the app with a small helper script.
 
 use std::{
@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const REPO: &str = "mormitech/mormiAmp";
-const TAG_PREFIX: &str = "native-v";
+const TAG_PREFIX: &str = "v";
 pub const PAGE: &str = "https://github.com/mormitech/mormiAmp/releases";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -342,6 +342,6 @@ mod net {
     #[ignore]
     fn live_lookup() {
         let r = super::latest().unwrap();
-        println!("latest native release: {:?}", r.map(|r| r.version));
+        println!("latest release: {:?}", r.map(|r| r.version));
     }
 }

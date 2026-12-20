@@ -1,4 +1,4 @@
-name: Native (Rust)
+name: Build
 
 permissions:
   contents: read
@@ -6,8 +6,7 @@ permissions:
 on:
   push:
     branches: [master]
-    tags: ["native-v*"]
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    tags: ["v*"]
   workflow_dispatch:
 
 jobs:
@@ -57,12 +56,17 @@ jobs:
             rust/mormiAmp-*.tar.gz
 
   release:
-    if: startsWith(github.ref, 'refs/tags/native-v')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches Cargo.toml version
+        run: |
+          [ "v$(grep -m1 '^version' rust/Cargo.toml | cut -d'"' -f2)" = "$GITHUB_REF_NAME" ] \
+            || { echo "Tag $GITHUB_REF_NAME does not match rust/Cargo.toml version"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           path: release
@@ -74,5 +78,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" release/* \
-            --repo "$GITHUB_REPOSITORY" --title "mormiAmp (native) $GITHUB_REF_NAME" \
-            --generate-notes --prerelease
+            --repo "$GITHUB_REPOSITORY" --title "mormiAmp $GITHUB_REF_NAME" \
+            --generate-notes

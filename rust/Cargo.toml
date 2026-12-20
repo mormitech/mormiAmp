@@ -1,6 +1,6 @@
 [package]
 name = "mormiamp"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "mormiAmp: a native Winamp-style player"
 license = "MIT"
