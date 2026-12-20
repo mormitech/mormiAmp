@@ -8,12 +8,30 @@ pub enum Kind {
     Playlist,
 }
 
+static PL_WU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static PL_HU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+
+/// The playlist grows in steps of 25 x 29 pixels (webamp)
+pub fn pl_units() -> (i32, i32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PL_WU.load(Relaxed), PL_HU.load(Relaxed))
+}
+
+pub fn set_pl_units(w: i32, h: i32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PL_WU.store(w.clamp(0, 40), Relaxed);
+    PL_HU.store(h.clamp(0, 40), Relaxed);
+}
+
 impl Kind {
     /// Classic Winamp window sizes
     pub fn size(self) -> (i32, i32) {
         match self {
             Kind::Main | Kind::Equalizer => (275, 116),
-            Kind::Playlist => (275, 232),
+            Kind::Playlist => {
+                let (wu, hu) = pl_units();
+                (275 + 25 * wu, 116 + 29 * hu)
+            }
         }
     }
 

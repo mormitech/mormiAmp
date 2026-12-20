@@ -21,7 +21,9 @@ pub struct View<'a> {
 }
 
 /// Visible playlist rows
-pub const ROWS: usize = 19;
+pub fn rows() -> usize {
+    ((Kind::Playlist.size().1 - 58) / 9).max(1) as usize
+}
 
 pub struct Canvas<'a> {
     buf: &'a mut [u32],
@@ -319,7 +321,7 @@ fn main(c: &mut Canvas, k: &Skin, v: &View) {
     }
 
     // title, bitrate, sample rate, channels
-    c.marquee(k, &p.display_title(), 111, 24, 154, v.marquee);
+    c.marquee(k, &p.display_title(), 111, 27, 154, v.marquee);
     let playing = p.status != Status::Stopped;
     let info = p.info.as_ref().filter(|_| playing);
     if let Some(m) = info {
@@ -487,13 +489,18 @@ fn playlist(c: &mut Canvas, k: &Skin, v: &View) {
         c.blit(pe, 31, 42, 20, th, w - 20, yy);
         yy += 29;
     }
+    let mut bx = 125;
+    while bx < w - 150 {
+        c.blit(pe, 179, 0, 25, 38, bx, h - 38);
+        bx += 25;
+    }
     c.blit(pe, 0, 72, 125, 38, 0, h - 38);
     c.blit(pe, 126, 72, 150, 38, w - 150, h - 38);
 
     // list
     c.fill(12, 20, w - 32, h - 58, k.pl_normal_bg);
     let list = &p.pl;
-    for r in 0..ROWS {
+    for r in 0..rows() {
         let i = list.scroll + r;
         let Some(e) = list.entries.get(i) else { break };
         let ry = 20 + r as i32 * 9;
@@ -522,7 +529,7 @@ fn playlist(c: &mut Canvas, k: &Skin, v: &View) {
         c.blit(pe, 52, 42, 9, 9, w - 11, 3);
     }
     // scroll handle
-    let max = list.entries.len().saturating_sub(ROWS);
+    let max = list.entries.len().saturating_sub(rows());
     let frac = if max == 0 { 0.0 } else { list.scroll as f32 / max as f32 };
     let travel = h - 58 - 18;
     let hy = 20 + (frac * travel as f32).round() as i32;

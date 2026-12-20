@@ -70,3 +70,48 @@ pub fn after_create(window: &Window, kind: Kind) {
         }
     }
 }
+
+/// Files the system asked us to open ("Open with", double-click in the Finder), waiting for the UI to pick them up.
+static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_opened() -> Vec<std::path::PathBuf> {
+    std::mem::take(&mut *OPENED.lock().unwrap())
+}
+
+/// macOS hands opened files over as an Apple event, not on the command line; winit does not forward it.
+/// Teach its application delegate `application:openFiles:`.
+#[cfg(target_os = "macos")]
+pub fn install_open_handler() {
+    use objc2::{
+        ffi::class_addMethod,
+        runtime::{AnyObject, Imp, Sel},
+        sel,
+    };
+    use objc2_app_kit::{NSApplication, NSApplicationDelegateReply};
+    use objc2_foundation::{MainThreadMarker, NSArray, NSString};
+
+    extern "C" fn open_files(_this: &AnyObject, _sel: Sel, app: &NSApplication, files: &NSArray<NSString>) {
+        if let Ok(mut v) = OPENED.lock() {
+            for f in files.iter() {
+                v.push(std::path::PathBuf::from(f.to_string()));
+            }
+        }
+        unsafe { app.replyToOpenOrPrint(NSApplicationDelegateReply::Success) };
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(delegate) = (unsafe { app.delegate() }) else {
+        eprintln!("open handler: no application delegate yet");
+        return;
+    };
+    let obj: &AnyObject = unsafe { &*(objc2::rc::Retained::as_ptr(&delegate) as *const AnyObject) };
+    let cls = obj.class();
+    unsafe {
+        let imp: Imp = std::mem::transmute(open_files as extern "C" fn(&AnyObject, Sel, &NSApplication, &NSArray<NSString>));
+        class_addMethod(cls as *const _ as *mut _, sel!(application:openFiles:).as_ptr(), Some(imp), c"v@:@@".as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_open_handler() {}

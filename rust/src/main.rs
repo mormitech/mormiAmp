@@ -43,7 +43,7 @@ use winit::{
 
 use config::{Saved, Settings, Sub};
 use dialogs::{Cmd, Colors, Info, InfoHit, Item, Popup, INFO_H, INFO_W};
-use draw::{Canvas, View, ROWS};
+use draw::{rows, Canvas, View};
 use geom::{adjacent, snap, R};
 use player::{Player, Status};
 use skin::Skin;
@@ -117,6 +117,9 @@ struct App {
     autoplay: Option<usize>,
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
     update_pending: Option<updater::Release>,
+    on_top: bool,
+    /// playlist resize in progress: window index and the offset from the cursor to the bottom-right corner
+    resize: Option<(usize, (f64, f64))>,
 }
 
 impl App {
@@ -127,6 +130,7 @@ impl App {
             Some(bytes) => Skin::load(Some(&bytes)),
             None => Skin::load(None),
         };
+        ui::set_pl_units(settings.pl_size.0, settings.pl_size.1);
         let mut player = Player::new();
         player.shuffle = settings.shuffle;
         player.repeat = settings.repeat;
@@ -141,7 +145,7 @@ impl App {
         }
         if let Some(c) = settings.current.filter(|c| *c < player.pl.entries.len()) {
             player.pl.current = Some(c);
-            player.pl.reveal(c, ROWS);
+            player.pl.reveal(c, rows());
         }
         let st = State {
             eq_on: settings.eq_on,
@@ -180,6 +184,8 @@ impl App {
             autoplay: None,
             update_rx: None,
             update_pending: None,
+            on_top: settings.on_top,
+            resize: None,
         };
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         if !args.is_empty() {
@@ -213,6 +219,8 @@ impl App {
                 vis::Mode::Off => 2,
             },
             skin: self.skin_path.clone(),
+            on_top: self.on_top,
+            pl_size: ui::pl_units(),
             current: self.player.pl.current,
         }
     }
@@ -252,7 +260,8 @@ impl App {
             .with_position(LogicalPosition::new(x, y))
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(visible);
+            .with_visible(visible)
+            .with_window_level(if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         // Only the main window is a "real" application window; the others are
         // auxiliary and must not show up separately in the window switcher.
         let attrs = platform::auxiliary_attributes(attrs, kind, self.wins.first().map(|w| &*w.window));
@@ -509,7 +518,7 @@ impl App {
     fn play_files(&mut self, paths: Vec<PathBuf>) {
         if let Some(first) = self.player.add(paths) {
             self.player.play_index(first);
-            self.player.pl.reveal(first, ROWS);
+            self.player.pl.reveal(first, rows());
         }
         self.after_list_change();
     }
@@ -521,7 +530,7 @@ impl App {
 
     fn after_list_change(&mut self) {
         let n = self.player.pl.entries.len();
-        self.player.pl.clamp_scroll(ROWS);
+        self.player.pl.clamp_scroll(rows());
         let _ = n;
         self.mark_dirty();
         self.redraw_all();
@@ -650,6 +659,14 @@ impl App {
                 self.mark_dirty();
             }
             Cmd::FileInfo => self.open_info_current(el),
+            Cmd::AlwaysOnTop => {
+                self.on_top = !self.on_top;
+                let level = if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+                for w in &self.wins {
+                    w.window.set_window_level(level);
+                }
+                self.mark_dirty();
+            }
             Cmd::CheckUpdates => {
                 if self.update_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -844,6 +861,7 @@ impl App {
             Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining),
             Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T"),
             Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
+            Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
             Item::checked("Repeat", Cmd::Repeat, pl.repeat).hint("R"),
             Item::checked("Shuffle", Cmd::Shuffle, pl.shuffle).hint("S"),
             Item::sep(),
@@ -1051,7 +1069,7 @@ impl App {
                 self.mark_dirty();
             }
             Slider::PlScroll => {
-                let max = self.player.pl.entries.len().saturating_sub(ROWS);
+                let max = self.player.pl.entries.len().saturating_sub(rows());
                 let f = along(y, r.y, r.h, 18);
                 self.player.pl.scroll = (f * max as f32).round() as usize;
             }
@@ -1066,7 +1084,7 @@ impl App {
             return None;
         }
         let row = ((y - 20.0) / 9.0) as usize;
-        if row >= ROWS {
+        if row >= rows() {
             return None;
         }
         let i = self.player.pl.scroll + row;
@@ -1261,6 +1279,15 @@ impl ApplicationHandler for App {
             return;
         }
         self.poll_updates(event_loop);
+        let opened = platform::take_opened();
+        if !opened.is_empty() {
+            // "Open with": these files replace the playlist and start playing
+            self.player.pl.clear();
+            if let Some(i) = self.player.add(opened) {
+                self.player.play_index(i);
+            }
+            self.after_list_change();
+        }
         self.process_dropped();
         let now = Instant::now();
         let playing = self.player.status == Status::Playing;
@@ -1271,7 +1298,7 @@ impl ApplicationHandler for App {
             if before != self.player.pl.current {
                 self.mark_dirty();
                 if let Some(c) = self.player.pl.current {
-                    self.player.pl.reveal(c, ROWS);
+                    self.player.pl.reveal(c, rows());
                 }
             }
 
@@ -1342,7 +1369,7 @@ impl ApplicationHandler for App {
                 };
                 match self.wins[index].kind {
                     Kind::Playlist => {
-                        let max = self.player.pl.entries.len().saturating_sub(ROWS) as i64;
+                        let max = self.player.pl.entries.len().saturating_sub(rows()) as i64;
                         let s = self.player.pl.scroll as i64 - (steps.round() as i64);
                         self.player.pl.scroll = s.clamp(0, max) as usize;
                         self.wins[index].window.request_redraw();
@@ -1356,7 +1383,20 @@ impl ApplicationHandler for App {
                 let (x, y) = (position.x / z, position.y / z);
                 let kind = self.wins[index].kind;
 
-                if self.drag.is_some() {
+                if let Some((ri, (gx, gy))) = self.resize {
+                    if ri == index {
+                        let (wu, hu) = ((x + gx - 275.0) / 25.0, (y + gy - 116.0) / 29.0);
+                        let (wu, hu) = (wu.round().max(0.0) as i32, hu.round().max(0.0) as i32);
+                        if (wu, hu) != ui::pl_units() {
+                            ui::set_pl_units(wu, hu);
+                            let (w, h) = Kind::Playlist.size();
+                            let _ = self.wins[index].window.request_inner_size(LogicalSize::new(w, h));
+                            self.player.pl.clamp_scroll(rows());
+                            self.mark_dirty();
+                            self.redraw_all();
+                        }
+                    }
+                } else if self.drag.is_some() {
                     self.drag_to(index);
                 } else if let Some(s) = self.wins[index].touch.slider {
                     self.set_slider(s, x, y);
@@ -1444,6 +1484,13 @@ impl App {
             self.player.vis.cycle();
             self.player.vis.clear();
             self.mark_dirty();
+        } else if kind == Kind::Playlist && {
+            let (w, h) = kind.size();
+            x >= (w - 20) as f64 && y >= (h - 20) as f64
+        } {
+            // bottom-right handle: resize in steps of 25 x 29
+            let (w, h) = kind.size();
+            self.resize = Some((index, ((w as f64 - x), (h as f64 - y))));
         } else if kind == Kind::Playlist && self.playlist_row(x, y).is_some() {
             let i = self.playlist_row(x, y).unwrap();
             self.click_row(i);
@@ -1459,16 +1506,17 @@ impl App {
             }
             self.last_click = Some((now, i));
             self.wins[index].window.request_redraw();
-        } else if y < kind.title_height() as f64 {
-            if kind == Kind::Main && self.last_click.map(|(t, r)| r == usize::MAX && t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
-                // double-click on the main title bar: file info, like Winamp
+        } else if kind == Kind::Main && x >= 111.0 && x < 265.0 && y >= 24.0 && y < 36.0 {
+            // double-click on the song title: file info with all the details
+            if self.last_click.map(|(t, r)| r == usize::MAX && t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
                 self.last_click = None;
                 self.open_info_current(event_loop);
                 return;
             }
-            if kind == Kind::Main {
-                self.last_click = Some((Instant::now(), usize::MAX));
-            }
+            self.last_click = Some((Instant::now(), usize::MAX));
+            self.start_drag(index);
+        } else if kind == Kind::Main || y < kind.title_height() as f64 {
+            // the whole player surface drags the window, as in Winamp
             self.start_drag(index);
         }
     }
@@ -1483,6 +1531,9 @@ impl App {
     }
 
     fn left_release(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        if self.resize.take().is_some() {
+            self.save_layout();
+        }
         if self.drag.take().is_some() {
             self.save_layout();
         }
@@ -1518,10 +1569,10 @@ impl App {
             WindowEvent::Focused(false) | WindowEvent::CloseRequested => self.close_popup(),
             WindowEvent::RedrawRequested => {
                 let colors = Colors {
-                    bg: self.skin.pl_normal_bg,
-                    fg: self.skin.pl_normal,
-                    hot_bg: self.skin.pl_selected_bg,
-                    hot_fg: self.skin.pl_current,
+                    bg: 0xFFFFFF,
+                    fg: 0x000000,
+                    hot_bg: 0x2A6FDB,
+                    hot_fg: 0xFFFFFF,
                     border: 0x808080,
                 };
                 let App { popup, font, .. } = self;
@@ -1662,6 +1713,7 @@ impl App {
 fn main() {
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
+    platform::install_open_handler();
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("run");
     app.persist();

@@ -41,6 +41,7 @@ pub enum Cmd {
     SortRandom,
     FileInfo,
     CheckUpdates,
+    AlwaysOnTop,
 }
 
 pub struct Item {

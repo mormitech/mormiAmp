@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "mormiamp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "fontdue",
@@ -1519,6 +1519,7 @@ dependencies = [
  "lofty",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "rfd",
  "serde_json",
  "sha2",

@@ -33,6 +33,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleTypeName</key><string>Audio</string>
     <key>CFBundleTypeRole</key><string>Viewer</string>
     <key>LSItemContentTypes</key><array><string>public.audio</string></array>
+    <key>CFBundleTypeExtensions</key><array>
+$(for e in mp3 flac ogg oga wav m4a aac opus aif aiff mka caf; do echo "      <string>$e</string>"; done)
+    </array>
   </dict></array>
 </dict></plist>
 PLIST

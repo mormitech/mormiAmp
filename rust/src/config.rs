@@ -55,6 +55,8 @@ pub struct Settings {
     pub vis: u8,
     pub skin: Option<String>,
     pub current: Option<usize>,
+    pub on_top: bool,
+    pub pl_size: (i32, i32),
 }
 
 impl Default for Settings {
@@ -71,6 +73,8 @@ impl Default for Settings {
             vis: 0,
             skin: None,
             current: None,
+            on_top: false,
+            pl_size: (0, 4),
         }
     }
 }
@@ -98,6 +102,12 @@ pub fn load_settings() -> Settings {
             "vis" => s.vis = v.parse().unwrap_or(0),
             "skin" if !v.is_empty() => s.skin = Some(v.to_string()),
             "current" => s.current = v.parse().ok(),
+            "on_top" => s.on_top = v == "1",
+            "pl_size" => {
+                if let Some((a, b)) = v.split_once(',') {
+                    s.pl_size = (a.parse().unwrap_or(0), b.parse().unwrap_or(4));
+                }
+            }
             _ => {}
         }
     }
@@ -109,7 +119,7 @@ pub fn save_settings(s: &Settings) {
     let _ = fs::create_dir_all(&dir);
     let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
     let text = format!(
-        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\n",
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\npl_size {},{}\n",
         s.volume,
         s.balance,
         s.eq_on as i32,
@@ -121,6 +131,9 @@ pub fn save_settings(s: &Settings) {
         s.vis,
         s.skin.clone().unwrap_or_default(),
         s.current.map(|c| c.to_string()).unwrap_or_default(),
+        s.on_top as i32,
+        s.pl_size.0,
+        s.pl_size.1,
     );
     let tmp = dir.join("settings.tmp");
     if fs::write(&tmp, text).is_ok() {
