@@ -36,6 +36,8 @@ cargo run --release -- song.mp3          # or: cargo build --release
 ./packaging/macos-app.sh                 # macOS: wraps the binary in mormiAmp.app
 ```
 
+Windows: the release has `mormiAmp-setup-<version>-windows-x64.exe` (per-user install, Start menu entry) and a portable zip.
+
 Linux needs the ALSA headers (`libasound2-dev`).
 
 Settings live in `~/Library/Application Support/mormiAmp` (macOS), `%APPDATA%\mormiAmp` (Windows) or `~/.config/mormiAmp` (Linux).
