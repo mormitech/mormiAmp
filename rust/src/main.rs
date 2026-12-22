@@ -1350,7 +1350,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.redraw(index),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.wins[index].window.request_redraw(),
-            WindowEvent::DroppedFile(p) => self.dropped.push(p),
+            WindowEvent::DroppedFile(p) => {
+                eprintln!("drop: window {index} file {}", p.display());
+                self.dropped.push(p)
+            }
             WindowEvent::Focused(focused) => {
                 self.wins[index].focused = focused;
                 if focused && index == 0 && !self.minimised.is_empty() {
