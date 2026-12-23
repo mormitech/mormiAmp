@@ -94,7 +94,7 @@ fn read_zip(wsz: &[u8]) -> HashMap<String, Vec<u8>> {
 impl Skin {
     /// Loads a skin. Whatever the skin does not provide comes from the built-in classic one.
     pub fn load(user: Option<&[u8]>) -> Skin {
-        let mut files = read_zip(include_bytes!("../assets/base-2.91.wsz"));
+        let mut files = read_zip(include_bytes!("../assets/mormiamp-default.wsz"));
         if let Some(u) = user {
             files.extend(read_zip(u));
         }
