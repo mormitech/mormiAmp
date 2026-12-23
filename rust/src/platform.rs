@@ -71,6 +71,27 @@ pub fn after_create(window: &Window, kind: Kind) {
     }
 }
 
+/// Brings the window in front of other apps' windows without taking keyboard focus
+/// (Winamp raises all its windows together; macOS only raises the one that was clicked).
+#[allow(unused_variables)]
+pub fn raise(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSView;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::AppKit(h) = handle.as_raw() {
+                // SAFETY: the pointer is the live NSView of one of our windows.
+                let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+                if let Some(ns_window) = view.window() {
+                    unsafe { ns_window.orderFrontRegardless() };
+                }
+            }
+        }
+    }
+}
+
 /// Files the system asked us to open ("Open with", double-click in the Finder), waiting for the UI to pick them up.
 static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 

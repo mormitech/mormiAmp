@@ -1373,6 +1373,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(focused) => {
                 self.wins[index].focused = focused;
+                if focused {
+                    // the whole player comes forward together, not just the clicked window
+                    for (i, w) in self.wins.iter().enumerate() {
+                        if i != index && w.visible {
+                            platform::raise(&w.window);
+                        }
+                    }
+                }
                 if focused && index == 0 && !self.minimised.is_empty() {
                     for i in std::mem::take(&mut self.minimised) {
                         self.wins[i].window.set_visible(true);
