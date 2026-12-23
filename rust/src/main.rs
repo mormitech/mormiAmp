@@ -679,6 +679,9 @@ impl App {
                 for w in &self.wins {
                     w.window.set_window_level(level);
                 }
+                if let Some(i) = &self.info {
+                    i.window.set_window_level(level);
+                }
                 self.mark_dirty();
             }
             Cmd::CheckUpdates => {
@@ -966,7 +969,8 @@ impl App {
             .with_title("File Info")
             .with_inner_size(LogicalSize::new(INFO_W as f64, INFO_H as f64))
             .with_position(PhysicalPosition::new(at.x + (30.0 * s) as i32, at.y + (30.0 * s) as i32))
-            .with_resizable(false);
+            .with_resizable(false)
+            .with_window_level(if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         let Ok(window) = el.create_window(attrs) else { return };
         let window = Arc::new(window);
         let Some(ctx) = self.context.as_ref() else { return };
