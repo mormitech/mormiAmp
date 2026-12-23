@@ -289,7 +289,8 @@ impl App {
 
     fn marquee_offset(&self) -> i32 {
         let t = &self.marquee_title;
-        if t.chars().count() < MARQUEE_MAX_LENGTH {
+        let max = if ui::main_shaded() { 8 } else { MARQUEE_MAX_LENGTH };
+        if t.chars().count() < max {
             return 0;
         }
         let cycle = (t.chars().count() + MARQUEE_SEPARATOR.len()) * 5;

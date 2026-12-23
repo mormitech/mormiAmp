@@ -298,9 +298,15 @@ fn main_shaded(c: &mut Canvas, k: &Skin, v: &View) {
     c.blit(&k.titlebar, if is_down(t, Btn::Shade) { 9 } else { 0 }, 27, 9, 9, 254, 3);
     c.blit(&k.titlebar, 18, if is_down(t, Btn::Close) { 9 } else { 0 }, 9, 9, 264, 3);
     let pos = p.position() as i64;
-    let time = if p.status == Status::Stopped { "00:00".to_string() } else { format!("{:02}:{:02}", (pos / 60).min(99), pos % 60) };
-    c.text(k, &time, 215, 4, 25, None);
-    c.marquee(k, &p.display_title(), 6, 4, 204, v.marquee);
+    let (m, sec) = if p.status == Status::Stopped { (0, 0) } else { ((pos / 60).min(99), pos % 60) };
+    // the sprite has two black wells: the title (x 78..117) and the time (x 125..157, its colon is pre-drawn)
+    for (i, ch) in format!("{:02}", m).chars().enumerate() {
+        c.text(k, &ch.to_string(), 134 + 5 * i as i32, 4, 5, None);
+    }
+    for (i, ch) in format!("{:02}", sec).chars().enumerate() {
+        c.text(k, &ch.to_string(), 147 + 5 * i as i32, 4, 5, None);
+    }
+    c.marquee(k, &p.display_title(), 79, 4, 38, v.marquee);
 }
 
 fn main(c: &mut Canvas, k: &Skin, v: &View) {
