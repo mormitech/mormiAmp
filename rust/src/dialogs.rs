@@ -20,6 +20,7 @@ pub enum Cmd {
     LoadSkin,
     BaseSkin,
     Skin(usize),
+    Shade,
     TimeElapsed,
     TimeRemaining,
     DoubleSize,

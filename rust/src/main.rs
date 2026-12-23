@@ -131,6 +131,7 @@ impl App {
             None => Skin::load(None),
         };
         ui::set_pl_units(settings.pl_size.0, settings.pl_size.1);
+        ui::set_main_shaded(settings.shaded);
         let mut player = Player::new();
         player.shuffle = settings.shuffle;
         player.repeat = settings.repeat;
@@ -220,6 +221,7 @@ impl App {
             },
             skin: self.skin_path.clone(),
             on_top: self.on_top,
+            shaded: ui::main_shaded(),
             pl_size: ui::pl_units(),
             current: self.player.pl.current,
         }
@@ -437,9 +439,20 @@ impl App {
 
     /// Ctrl+D: main window at 1x / 2x, pushing docked neighbours out of the way.
     fn toggle_double(&mut self) {
+        self.resize_main(|s| s.st.doubled = !s.st.doubled);
+    }
+
+    /// Windowshade: the main window collapses to its title bar (Winamp: Ctrl+W, double-click the title bar).
+    fn toggle_shade(&mut self) {
+        self.resize_main(|_| ui::set_main_shaded(!ui::main_shaded()));
+        self.mark_dirty();
+    }
+
+    /// Changes the main window's size with `change`, moving docked neighbours with it.
+    fn resize_main(&mut self, change: impl FnOnce(&mut Self)) {
         let before = self.rect_of(0);
         let old = self.logical_size(Kind::Main);
-        self.st.doubled = !self.st.doubled;
+        change(self);
         let new = self.logical_size(Kind::Main);
         let s = self.wins[0].window.scale_factor();
         let (dx, dy) = (((new.0 - old.0) as f64 * s).round() as i32, ((new.1 - old.1) as f64 * s).round() as i32);
@@ -630,6 +643,7 @@ impl App {
             Cmd::TimeElapsed => self.set_time_mode(false),
             Cmd::TimeRemaining => self.set_time_mode(true),
             Cmd::DoubleSize => self.toggle_double(),
+            Cmd::Shade => self.toggle_shade(),
             Cmd::Repeat => {
                 self.player.repeat = !self.player.repeat;
                 self.mark_dirty();
@@ -861,6 +875,7 @@ impl App {
             Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining),
             Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T"),
             Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
+            Item::checked("Windowshade mode", Cmd::Shade, ui::main_shaded()).hint("Ctrl+W"),
             Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
             Item::checked("Repeat", Cmd::Repeat, pl.repeat).hint("R"),
             Item::checked("Shuffle", Cmd::Shuffle, pl.shuffle).hint("S"),
@@ -994,6 +1009,7 @@ impl App {
                 self.persist();
                 event_loop.exit()
             }
+            Btn::Shade if kind == Kind::Main => self.toggle_shade(),
             Btn::Close => self.set_visible(index, false),
             Btn::Minimize => {
                 self.minimised = (1..self.wins.len()).filter(|&i| self.wins[i].visible).collect();
@@ -1127,6 +1143,7 @@ impl App {
             }
             match code {
                 Some(KeyCode::KeyD) => self.toggle_double(),
+                Some(KeyCode::KeyW) => self.toggle_shade(),
                 Some(KeyCode::KeyT) => self.set_time_mode(!self.st.remaining),
                 Some(KeyCode::KeyR) => {
                     self.player.pl.reverse();
@@ -1517,6 +1534,16 @@ impl App {
                 return;
             }
             self.last_click = Some((Instant::now(), usize::MAX));
+            self.start_drag(index);
+        } else if kind == Kind::Main && y < 14.0 {
+            // double-click on the title bar: windowshade
+            let key = usize::MAX - 1;
+            if self.last_click.map(|(t, r)| r == key && t.elapsed() < Duration::from_millis(400)).unwrap_or(false) {
+                self.last_click = None;
+                self.toggle_shade();
+                return;
+            }
+            self.last_click = Some((Instant::now(), key));
             self.start_drag(index);
         } else if kind == Kind::Main || y < kind.title_height() as f64 {
             // the whole player surface drags the window, as in Winamp

@@ -22,6 +22,7 @@ Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/web
 | `Del` | remove selected from the playlist |
 | `Ctrl+A` / `Ctrl+R` | select all / reverse the list |
 | `Ctrl+D` | double size |
+| `Ctrl+W` | windowshade (collapse the main window; also double-click its title bar) |
 | `Ctrl+T` | elapsed / remaining time |
 | `Alt+G` `Alt+E` | equalizer, playlist |
 | `Alt+3` | file info |

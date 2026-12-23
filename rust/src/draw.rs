@@ -289,7 +289,24 @@ fn clock(c: &mut Canvas, k: &Skin, secs: i64, minus: bool) {
     }
 }
 
+/// Windowshade: just the title bar, with the song title and the time
+fn main_shaded(c: &mut Canvas, k: &Skin, v: &View) {
+    let (t, p) = (v.touch, v.p);
+    c.blit(&k.titlebar, 27, if v.active { 29 } else { 42 }, 275, 14, 0, 0);
+    // minimise, restore (the shade button) and close
+    c.blit(&k.titlebar, if is_down(t, Btn::Minimize) { 9 } else { 0 }, 0, 9, 9, 244, 3);
+    c.blit(&k.titlebar, if is_down(t, Btn::Shade) { 9 } else { 0 }, 27, 9, 9, 254, 3);
+    c.blit(&k.titlebar, 18, if is_down(t, Btn::Close) { 9 } else { 0 }, 9, 9, 264, 3);
+    let pos = p.position() as i64;
+    let time = if p.status == Status::Stopped { "00:00".to_string() } else { format!("{:02}:{:02}", (pos / 60).min(99), pos % 60) };
+    c.text(k, &time, 215, 4, 25, None);
+    c.marquee(k, &p.display_title(), 6, 4, 204, v.marquee);
+}
+
 fn main(c: &mut Canvas, k: &Skin, v: &View) {
+    if crate::ui::main_shaded() {
+        return main_shaded(c, k, v);
+    }
     let (st, t, p) = (v.st, v.touch, v.p);
     c.blit(&k.main, 0, 0, 275, 116, 0, 0);
     c.blit(&k.titlebar, 27, if v.active { 0 } else { 15 }, 275, 14, 0, 0);

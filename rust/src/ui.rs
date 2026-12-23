@@ -8,8 +8,17 @@ pub enum Kind {
     Playlist,
 }
 
+static MAIN_SHADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PL_WU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static PL_HU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+
+pub fn main_shaded() -> bool {
+    MAIN_SHADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_main_shaded(v: bool) {
+    MAIN_SHADED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The playlist grows in steps of 25 x 29 pixels (webamp)
 pub fn pl_units() -> (i32, i32) {
@@ -27,6 +36,7 @@ impl Kind {
     /// Classic Winamp window sizes
     pub fn size(self) -> (i32, i32) {
         match self {
+            Kind::Main if main_shaded() => (275, 14),
             Kind::Main | Kind::Equalizer => (275, 116),
             Kind::Playlist => {
                 let (wu, hu) = pl_units();
@@ -106,6 +116,11 @@ pub enum Slider {
 
 pub fn buttons(kind: Kind) -> Vec<(Btn, Rect)> {
     match kind {
+        Kind::Main if main_shaded() => vec![
+            (Btn::Minimize, Rect::new(244, 3, 9, 9)),
+            (Btn::Shade, Rect::new(254, 3, 9, 9)),
+            (Btn::Close, Rect::new(264, 3, 9, 9)),
+        ],
         Kind::Main => vec![
             (Btn::Minimize, Rect::new(244, 3, 9, 9)),
             (Btn::Shade, Rect::new(254, 3, 9, 9)),
@@ -153,6 +168,7 @@ pub fn buttons(kind: Kind) -> Vec<(Btn, Rect)> {
 
 pub fn sliders(kind: Kind) -> Vec<(Slider, Rect)> {
     match kind {
+        Kind::Main if main_shaded() => vec![],
         Kind::Main => vec![
             (Slider::Volume, Rect::new(107, 57, 68, 13)),
             (Slider::Balance, Rect::new(177, 57, 38, 13)),
