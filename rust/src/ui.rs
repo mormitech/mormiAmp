@@ -12,6 +12,21 @@ static MAIN_SHADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static PL_WU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static PL_HU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
 
+static PL_FONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(8);
+
+/// Playlist font size in skin pixels; a row is one pixel taller
+pub fn pl_font() -> i32 {
+    PL_FONT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_pl_font(px: i32) {
+    PL_FONT.store(px.clamp(crate::config::FONT_MIN, crate::config::FONT_MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pl_row_height() -> i32 {
+    pl_font() + 1
+}
+
 pub fn main_shaded() -> bool {
     MAIN_SHADED.load(std::sync::atomic::Ordering::Relaxed)
 }

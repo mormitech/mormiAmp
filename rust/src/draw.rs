@@ -17,12 +17,14 @@ pub struct View<'a> {
     pub menu: Option<(Menu, Option<usize>)>,
     /// marquee scroll offset in skin pixels
     pub marquee: i32,
+    /// number the songs in the playlist
+    pub numbers: bool,
     pub font: Option<&'a std::cell::RefCell<crate::font::Font>>,
 }
 
 /// Visible playlist rows
 pub fn rows() -> usize {
-    ((Kind::Playlist.size().1 - 58) / 9).max(1) as usize
+    ((Kind::Playlist.size().1 - 58) / crate::ui::pl_row_height()).max(1) as usize
 }
 
 pub struct Canvas<'a> {
@@ -523,28 +525,31 @@ fn playlist(c: &mut Canvas, k: &Skin, v: &View) {
     // list
     c.fill(12, 20, w - 32, h - 58, k.pl_normal_bg);
     let list = &p.pl;
+    let rh = crate::ui::pl_row_height();
     for r in 0..rows() {
         let i = list.scroll + r;
         let Some(e) = list.entries.get(i) else { break };
-        let ry = 20 + r as i32 * 9;
+        let ry = 20 + r as i32 * rh;
         if list.selected.contains(&i) {
-            c.fill(12, ry, w - 32, 9, k.pl_selected_bg);
+            c.fill(12, ry, w - 32, rh, k.pl_selected_bg);
         }
         let color = if list.current == Some(i) { k.pl_current } else { k.pl_normal };
         let time = e.secs().map(mmss).unwrap_or_default();
-        let name = format!("{}. {}", i + 1, e.title());
+        let name = if v.numbers { format!("{}. {}", i + 1, e.title()) } else { e.title() };
         if let Some(f) = v.font {
             let mut f = f.borrow_mut();
             let z = c.zoom() as f32;
-            let px = 8.0 * z;
+            let px = crate::ui::pl_font() as f32 * z;
+            // baseline: 7 of 9 pixels down at the classic size
+            let base = (ry as f32 + rh as f32 * 7.0 / 9.0) * z;
             let tw = f.width(&time, px);
             let right = (w - 20 - 4) as f32 * z;
-            c.ttf(&mut f, &name, 15.0 * z, (ry + 7) as f32 * z, px, color, right - tw - 6.0 * z);
-            c.ttf(&mut f, &time, right - tw, (ry + 7) as f32 * z, px, color, right + 1.0);
+            c.ttf(&mut f, &name, 15.0 * z, base, px, color, right - tw - 6.0 * z);
+            c.ttf(&mut f, &time, right - tw, base, px, color, right + 1.0);
         } else {
             let tw = time.chars().count() as i32 * 5;
-            c.text(k, &name, 15, ry + 2, w - 32 - 6 - tw - 4, Some(color));
-            c.text(k, &time, w - 20 - 4 - tw, ry + 2, tw, Some(color));
+            c.text(k, &name, 15, ry + (rh - 5) / 2, w - 32 - 6 - tw - 4, Some(color));
+            c.text(k, &time, w - 20 - 4 - tw, ry + (rh - 5) / 2, tw, Some(color));
         }
     }
 

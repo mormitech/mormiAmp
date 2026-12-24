@@ -16,6 +16,7 @@ mod meta;
 mod platform;
 mod player;
 mod playlist;
+mod prefs;
 mod skin;
 mod spline;
 mod ui;
@@ -51,8 +52,10 @@ use ui::{buttons, sliders, Act, Btn, Kind, Menu, Slider, State, Touch};
 
 type Surf = Surface<Arc<Window>, Arc<Window>>;
 
-/// Snap distance in logical pixels (webamp uses 15)
-const SNAP: f64 = 15.0;
+/// How long the mouse rests on a menu item before its submenu opens (or another one closes)
+const SUBMENU_DELAY: Duration = Duration::from_millis(180);
+/// A menu closes when none of its windows has had the focus for this long
+const BLUR_DELAY: Duration = Duration::from_millis(150);
 const MARQUEE_MAX_LENGTH: usize = 31;
 const MARQUEE_SEPARATOR: &str = " *** ";
 
@@ -83,6 +86,7 @@ enum Target {
     Skin(usize),
     Popup,
     Info,
+    Prefs,
 }
 
 struct App {
@@ -99,7 +103,13 @@ struct App {
     minimised: Vec<usize>,
     player: Player,
     font: Option<RefCell<font::Font>>,
-    popup: Option<Popup>,
+    /// the open pop-up menu and its open submenus, outermost first
+    popups: Vec<Popup>,
+    /// a submenu change waiting for the mouse to rest: menu level, item, when
+    submenu_at: Option<(usize, usize, Instant)>,
+    /// when the last menu window lost the focus, unless another one got it
+    menu_blur: Option<Instant>,
+    prefs: Option<prefs::Prefs>,
     info: Option<Info>,
     /// open playlist menu, highlighted item, and whether the mouse has moved since it opened
     menu: Option<(Menu, Option<usize>, bool)>,
@@ -118,6 +128,10 @@ struct App {
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
     update_pending: Option<updater::Release>,
     on_top: bool,
+    /// snap distance in logical pixels, 0 is off
+    snap: i32,
+    scroll_title: bool,
+    track_numbers: bool,
     /// playlist resize in progress: window index and the offset from the cursor to the bottom-right corner
     resize: Option<(usize, (f64, f64))>,
 }
@@ -132,6 +146,7 @@ impl App {
         };
         ui::set_pl_units(settings.pl_size.0, settings.pl_size.1);
         ui::set_main_shaded(settings.shaded);
+        ui::set_pl_font(settings.pl_font);
         let mut player = Player::new();
         player.shuffle = settings.shuffle;
         player.repeat = settings.repeat;
@@ -169,7 +184,10 @@ impl App {
             minimised: Vec::new(),
             player,
             font: font::Font::load().map(RefCell::new),
-            popup: None,
+            popups: Vec::new(),
+            submenu_at: None,
+            menu_blur: None,
+            prefs: None,
             info: None,
             menu: None,
             marquee_step: 0,
@@ -186,6 +204,9 @@ impl App {
             update_rx: None,
             update_pending: None,
             on_top: settings.on_top,
+            snap: settings.snap,
+            scroll_title: settings.scroll_title,
+            track_numbers: settings.track_numbers,
             resize: None,
         };
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -223,6 +244,10 @@ impl App {
             on_top: self.on_top,
             shaded: ui::main_shaded(),
             pl_size: ui::pl_units(),
+            snap: self.snap,
+            scroll_title: self.scroll_title,
+            track_numbers: self.track_numbers,
+            pl_font: ui::pl_font(),
             current: self.player.pl.current,
         }
     }
@@ -290,7 +315,7 @@ impl App {
     fn marquee_offset(&self) -> i32 {
         let t = &self.marquee_title;
         let max = if ui::main_shaded() { 8 } else { MARQUEE_MAX_LENGTH };
-        if t.chars().count() < max {
+        if !self.scroll_title || t.chars().count() < max {
             return 0;
         }
         let cycle = (t.chars().count() + MARQUEE_SEPARATOR.len()) * 5;
@@ -302,6 +327,7 @@ impl App {
         let zoom = self.zoom(index);
         let marquee = self.marquee_offset();
         let menu = self.menu.map(|(m, h, _)| (m, h));
+        let numbers = self.track_numbers;
         let App { wins, skin, st, player, font, .. } = self;
         let win = &mut wins[index];
         let size = win.window.inner_size();
@@ -318,6 +344,7 @@ impl App {
             active,
             menu: if win.kind == Kind::Playlist { menu } else { None },
             marquee,
+            numbers,
             font: font.as_ref(),
         };
         draw::draw(win.kind, &mut canvas, skin, &view);
@@ -327,6 +354,9 @@ impl App {
     fn redraw_all(&self) {
         for w in &self.wins {
             w.window.request_redraw();
+        }
+        if let Some(p) = &self.prefs {
+            p.window.request_redraw();
         }
     }
 
@@ -397,7 +427,7 @@ impl App {
         let sy = (now.y as f64 + cursor.1 - (d.origin.y as f64 + d.grab.1)).round() as i32;
 
         let moved: Vec<R> = d.group.iter().map(|(_, r)| r.shift(sx, sy)).collect();
-        let thr = (SNAP * self.wins[0].window.scale_factor()).round() as i32;
+        let thr = (self.snap as f64 * self.wins[0].window.scale_factor()).round() as i32;
         let (ax, ay) = snap(&moved, &d.others, d.screen, thr);
         for (i, r) in &d.group {
             self.wins[*i]
@@ -640,6 +670,7 @@ impl App {
                 }
             }
             Cmd::BaseSkin => self.load_skin(None),
+            Cmd::ReloadSkin => self.load_skin(self.skin_path.clone()),
             Cmd::Skin(i) => self.load_skin(Some(format!("builtin:{i}"))),
             Cmd::TimeElapsed => self.set_time_mode(false),
             Cmd::TimeRemaining => self.set_time_mode(true),
@@ -680,10 +711,22 @@ impl App {
                 for w in &self.wins {
                     w.window.set_window_level(level);
                 }
-                if let Some(i) = &self.info {
-                    i.window.set_window_level(level);
+                for w in self.dialogs() {
+                    w.set_window_level(level);
                 }
                 self.mark_dirty();
+            }
+            Cmd::Preferences => self.open_prefs(el),
+            Cmd::SnapLess => self.snap = (self.snap - config::SNAP_STEP).max(0),
+            Cmd::SnapMore => self.snap = (self.snap + config::SNAP_STEP).min(config::SNAP_MAX),
+            Cmd::ScrollTitle => {
+                self.scroll_title = !self.scroll_title;
+                self.marquee_step = 0;
+            }
+            Cmd::TrackNumbers => self.track_numbers = !self.track_numbers,
+            Cmd::FontSmaller | Cmd::FontLarger => {
+                ui::set_pl_font(ui::pl_font() + if cmd == Cmd::FontLarger { 1 } else { -1 });
+                self.player.pl.clamp_scroll(rows());
             }
             Cmd::CheckUpdates => {
                 if self.update_rx.is_none() {
@@ -810,27 +853,44 @@ impl App {
     // --- pop-up and dialog windows ---
 
     fn close_popup(&mut self) {
-        if let Some(p) = self.popup.take() {
-            self.ids.remove(&p.window.id());
+        self.close_popups_from(0);
+    }
+
+    /// Closes the menus from `level` inwards
+    fn close_popups_from(&mut self, level: usize) {
+        while self.popups.len() > level {
+            if let Some(p) = self.popups.pop() {
+                self.ids.remove(&p.window.id());
+            }
+        }
+        if let Some(p) = self.popups.last_mut() {
+            p.open = None;
+            p.window.request_redraw();
+        }
+        self.submenu_at = None;
+        if self.popups.is_empty() {
+            self.menu_blur = None;
         }
     }
 
-    fn open_popup(&mut self, el: &ActiveEventLoop, items: Vec<Item>, at: PhysicalPosition<i32>) {
-        self.close_popup();
+    /// `at` is where the menu goes; `flip_x` is its right edge when it does not fit there (submenus).
+    fn popup_window(&mut self, el: &ActiveEventLoop, items: Vec<Item>, at: PhysicalPosition<i32>, flip_x: Option<i32>) {
         let mut g = self.font.as_ref().map(|f| f.borrow_mut());
         let (w, h) = Popup::measure(&items, g.as_deref_mut());
         drop(g);
         let main = &self.wins[0].window;
-        let s = main.scale_factor();
+        let parent = self.popups.last().map(|p| &p.window).unwrap_or(main);
+        let s = parent.scale_factor();
         let mut pos = at;
-        if let Some(m) = main.current_monitor() {
+        if let Some(m) = parent.current_monitor() {
             let (mp, ms) = (m.position(), m.size());
             let (pw, ph) = ((w as f64 * s) as i32, (h as f64 * s) as i32);
-            if pos.x + pw > mp.x + ms.width as i32 {
-                pos.x = mp.x + ms.width as i32 - pw;
+            let (right, bottom) = (mp.x + ms.width as i32, mp.y + ms.height as i32);
+            if pos.x + pw > right {
+                pos.x = flip_x.unwrap_or(right) - pw;
             }
-            if pos.y + ph > mp.y + ms.height as i32 {
-                pos.y = (at.y - ph).max(mp.y);
+            if pos.y + ph > bottom {
+                pos.y = if flip_x.is_some() { bottom - ph } else { at.y - ph }.max(mp.y);
             }
         }
         let attrs = Window::default_attributes()
@@ -839,6 +899,8 @@ impl App {
             .with_position(pos)
             .with_decorations(false)
             .with_resizable(false)
+            // a submenu leaves the keyboard with its parent until the mouse enters it
+            .with_active(self.popups.is_empty())
             .with_window_level(WindowLevel::AlwaysOnTop);
         let attrs = platform::auxiliary_attributes(attrs, Kind::Equalizer, Some(&**main));
         let window = match el.create_window(attrs) {
@@ -852,54 +914,210 @@ impl App {
         platform::after_create(&window, Kind::Equalizer);
         let Some(ctx) = self.context.as_ref() else { return };
         let Ok(surface) = Surface::new(ctx, window.clone()) else { return };
-        window.focus_window();
+        if self.popups.is_empty() {
+            window.focus_window();
+        }
         self.ids.insert(window.id(), Target::Popup);
-        self.popup = Some(Popup { window, surface, items, hover: None, opened: Instant::now() });
+        self.popups.push(Popup { window, surface, items, hover: None, open: None, opened: Instant::now() });
     }
 
+    fn open_popup(&mut self, el: &ActiveEventLoop, items: Vec<Item>, at: PhysicalPosition<i32>) {
+        self.close_popup();
+        self.popup_window(el, items, at, None);
+    }
+
+    /// Shows the submenu of item `i` of the menu at `level`, closing what was open there.
+    /// An item without a submenu only closes.
+    fn open_submenu(&mut self, el: &ActiveEventLoop, level: usize, i: usize) {
+        self.close_popups_from(level + 1);
+        let Some(p) = self.popups.get(level) else { return };
+        let sub = p.items[i].sub.clone();
+        if sub.is_empty() {
+            return;
+        }
+        let s = p.window.scale_factor();
+        let at = p.window.outer_position().unwrap_or_default();
+        let overlap = (3.0 * s) as i32;
+        let right = at.x + p.window.inner_size().width as i32 - overlap;
+        let top = at.y + (p.sub_top(i) as f64 * s) as i32;
+        self.popup_window(el, sub, PhysicalPosition::new(right, top), Some(at.x + overlap));
+        if self.popups.len() == level + 2 {
+            self.popups[level].open = Some(i);
+            self.popups[level].window.request_redraw();
+        }
+    }
+
+    /// Menu timers: delayed submenus, and closing once the focus has gone elsewhere
+    fn poll_menus(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        if self.menu_blur.is_some_and(|t| now >= t + BLUR_DELAY) {
+            self.menu_blur = None;
+            // a new submenu window reports a lost focus it never had
+            if !self.popups.iter().any(|p| p.window.has_focus()) {
+                self.close_popup();
+            }
+        }
+        if let Some((level, i, at)) = self.submenu_at {
+            if now >= at {
+                self.submenu_at = None;
+                self.open_submenu(el, level, i);
+            }
+        }
+    }
+
+    /// The right-click menu, grouped like Winamp's; settings that are rarely changed are in Preferences.
     fn main_menu(&self) -> Vec<Item> {
         let pl = &self.player;
         let vis = pl.vis.mode;
-        vec![
-            Item::new("Play file...", Cmd::OpenFiles).hint("L"),
-            Item::new("Play folder...", Cmd::OpenFolder),
+        let options = vec![
+            Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining).hint("Ctrl+T toggles"),
+            Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T toggles"),
             Item::sep(),
-            Item::checked("Equalizer", Cmd::ToggleEq, self.st.eq_visible).hint("Alt+G"),
-            Item::checked("Playlist editor", Cmd::TogglePl, self.st.pl_visible).hint("Alt+E"),
-            Item::sep(),
-            Item::checked("Base skin", Cmd::BaseSkin, self.skin_path.is_none()),
-        ]
-        .into_iter()
-        .chain(skin::BUILTIN.iter().enumerate().map(|(i, s)| {
-            Item::checked(s.0, Cmd::Skin(i), self.skin_path.as_deref() == Some(&format!("builtin:{i}")))
-        }))
-        .chain([
-            Item::new("Load skin file...", Cmd::LoadSkin),
-            Item::sep(),
-            Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining),
-            Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T"),
             Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
             Item::checked("Windowshade mode", Cmd::Shade, ui::main_shaded()).hint("Ctrl+W"),
-            Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
+            Item::sep(),
             Item::checked("Repeat", Cmd::Repeat, pl.repeat).hint("R"),
             Item::checked("Shuffle", Cmd::Shuffle, pl.shuffle).hint("S"),
-            Item::sep(),
-            Item::checked("Spectrum analyzer", Cmd::VisBars, vis == vis::Mode::Bars),
-            Item::checked("Oscilloscope", Cmd::VisScope, vis == vis::Mode::Scope),
-            Item::checked("No visualization", Cmd::VisOff, vis == vis::Mode::Off),
-            Item::sep(),
+        ];
+        let playback = vec![
             Item::new("Previous", Cmd::Prev).hint("Z"),
             Item::new("Play", Cmd::Play).hint("X"),
             Item::new("Pause", Cmd::Pause).hint("C"),
             Item::new("Stop", Cmd::Stop).hint("V"),
             Item::new("Next", Cmd::Next).hint("B"),
-            Item::sep(),
+        ];
+        let visualization = vec![
+            Item::checked("Spectrum analyzer", Cmd::VisBars, vis == vis::Mode::Bars),
+            Item::checked("Oscilloscope", Cmd::VisScope, vis == vis::Mode::Scope),
+            Item::checked("None", Cmd::VisOff, vis == vis::Mode::Off),
+        ];
+        let mut skins = vec![Item::new("Load skin file...", Cmd::LoadSkin), Item::sep()];
+        skins.extend(prefs::skins(self.skin_path.as_deref()).into_iter().map(|(name, on, cmd)| Item::checked(&name, cmd, on)));
+        vec![
+            Item::new("Play file...", Cmd::OpenFiles).hint("L"),
+            Item::new("Play folder...", Cmd::OpenFolder),
             Item::new("File info...", Cmd::FileInfo).hint("Alt+3"),
             Item::sep(),
+            Item::checked("Equalizer", Cmd::ToggleEq, self.st.eq_visible).hint("Alt+G"),
+            Item::checked("Playlist editor", Cmd::TogglePl, self.st.pl_visible).hint("Alt+E"),
+            Item::sep(),
+            Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
+            Item::submenu("Options", options),
+            Item::submenu("Playback", playback),
+            Item::submenu("Visualization", visualization),
+            Item::submenu("Skins", skins),
+            Item::sep(),
+            Item::new("Preferences...", Cmd::Preferences).hint("Ctrl+P"),
             Item::new("Check for updates...", Cmd::CheckUpdates),
+            Item::sep(),
             Item::new("Exit", Cmd::Exit),
-        ])
-        .collect()
+        ]
+    }
+
+    /// The open dialog windows
+    fn dialogs(&self) -> impl Iterator<Item = &Arc<Window>> {
+        self.info.iter().map(|i| &i.window).chain(self.prefs.iter().map(|p| &p.window))
+    }
+
+    /// A titled, fixed-size window near the player
+    fn dialog_window(&self, el: &ActiveEventLoop, title: &str, w: f32, h: f32) -> Option<(Arc<Window>, Surf)> {
+        let main = &self.wins[0].window;
+        let at = main.outer_position().unwrap_or_default();
+        let s = main.scale_factor();
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(w as f64, h as f64))
+            .with_position(PhysicalPosition::new(at.x + (30.0 * s) as i32, at.y + (30.0 * s) as i32))
+            .with_resizable(false)
+            .with_window_level(if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        let window = Arc::new(el.create_window(platform::dialog_attributes(attrs, main)).ok()?);
+        let surface = Surface::new(self.context.as_ref()?, window.clone()).ok()?;
+        window.focus_window();
+        Some((window, surface))
+    }
+
+    fn open_prefs(&mut self, el: &ActiveEventLoop) {
+        if let Some(p) = &self.prefs {
+            p.window.focus_window();
+            return;
+        }
+        let Some((window, surface)) = self.dialog_window(el, "mormiAmp Preferences", prefs::W, prefs::H) else { return };
+        self.ids.insert(window.id(), Target::Prefs);
+        self.prefs = Some(prefs::Prefs { window, surface, page: prefs::Page::General, focus: None, cursor: (0.0, 0.0) });
+    }
+
+    fn close_prefs(&mut self) {
+        if let Some(p) = self.prefs.take() {
+            self.ids.remove(&p.window.id());
+        }
+    }
+
+    fn pref_values(&self) -> prefs::Values {
+        prefs::Values {
+            on_top: self.on_top,
+            doubled: self.st.doubled,
+            shaded: ui::main_shaded(),
+            remaining: self.st.remaining,
+            scroll_title: self.scroll_title,
+            vis: self.player.vis.mode,
+            repeat: self.player.repeat,
+            shuffle: self.player.shuffle,
+            numbers: self.track_numbers,
+            font_px: ui::pl_font(),
+            snap: self.snap,
+            skin: self.skin_path.clone(),
+            version: updater::VERSION,
+            checking: self.update_rx.is_some(),
+        }
+    }
+
+    fn prefs_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        let values = self.pref_values();
+        let Some(p) = &mut self.prefs else { return };
+        let mut run = None;
+        match event {
+            WindowEvent::CloseRequested => return self.close_prefs(),
+            WindowEvent::RedrawRequested => {
+                let (page, focus) = (p.page, p.focus);
+                let font = self.font.as_ref();
+                return present(&p.window, &mut p.surface, |c| prefs::draw(c, font, page, focus, &values));
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                p.cursor = (position.x, position.y);
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                return;
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let s = p.window.scale_factor();
+                p.focus = None;
+                match prefs::hit(p.page, &values, (p.cursor.0 / s) as f32, (p.cursor.1 / s) as f32) {
+                    Some(prefs::Hit::Page(page)) => p.page = page,
+                    Some(prefs::Hit::Run(cmd)) => run = Some(cmd),
+                    None => {}
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => match event.logical_key {
+                Key::Named(NamedKey::Escape) => return self.close_prefs(),
+                Key::Named(NamedKey::Tab) => p.focus = prefs::next_focus(p.page, &values, p.focus, self.mods.shift_key()),
+                Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) => {
+                    p.page = prefs::next_page(p.page, k == NamedKey::ArrowUp);
+                    p.focus = None;
+                }
+                Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
+                    run = prefs::key_cmd(p.page, &values, p.focus, Some(k == NamedKey::ArrowRight));
+                }
+                Key::Named(NamedKey::Space | NamedKey::Enter) if !event.repeat => run = prefs::key_cmd(p.page, &values, p.focus, None),
+                _ => return,
+            },
+            _ => return,
+        }
+        p.window.request_redraw();
+        if let Some(cmd) = run {
+            self.run_cmd(el, cmd);
+        }
     }
 
     fn update_dialog(&self, level: rfd::MessageLevel, text: &str, buttons: rfd::MessageButtons) -> bool {
@@ -953,6 +1171,7 @@ impl App {
             }
         }
         self.release_input();
+        self.redraw_all();
     }
 
     fn open_info(&mut self, el: &ActiveEventLoop) {
@@ -963,21 +1182,8 @@ impl App {
             self.ids.remove(&i.window.id());
         }
         let m = meta::read(&path);
-        let main = &self.wins[0].window;
-        let at = main.outer_position().unwrap_or_default();
-        let s = main.scale_factor();
-        let attrs = Window::default_attributes()
-            .with_title("File Info")
-            .with_inner_size(LogicalSize::new(INFO_W as f64, INFO_H as f64))
-            .with_position(PhysicalPosition::new(at.x + (30.0 * s) as i32, at.y + (30.0 * s) as i32))
-            .with_resizable(false)
-            .with_window_level(if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
-        let Ok(window) = el.create_window(attrs) else { return };
-        let window = Arc::new(window);
-        let Some(ctx) = self.context.as_ref() else { return };
-        let Ok(surface) = Surface::new(ctx, window.clone()) else { return };
+        let Some((window, surface)) = self.dialog_window(el, "File Info", INFO_W, INFO_H) else { return };
         self.ids.insert(window.id(), Target::Info);
-        window.focus_window();
         self.info = Some(Info::new(window, surface, path, m));
     }
 
@@ -1104,7 +1310,7 @@ impl App {
         if x < 12.0 || x >= (w - 20) as f64 || y < 20.0 {
             return None;
         }
-        let row = ((y - 20.0) / 9.0) as usize;
+        let row = ((y - 20.0) / ui::pl_row_height() as f64) as usize;
         if row >= rows() {
             return None;
         }
@@ -1147,6 +1353,7 @@ impl App {
                 return;
             }
             match code {
+                Some(KeyCode::KeyP) => self.open_prefs(el),
                 Some(KeyCode::KeyD) => self.toggle_double(),
                 Some(KeyCode::KeyW) => self.toggle_shade(),
                 Some(KeyCode::KeyT) => self.set_time_mode(!self.st.remaining),
@@ -1168,6 +1375,12 @@ impl App {
                 Some(KeyCode::KeyE) => self.toggle_win(2),
                 Some(KeyCode::KeyG) => self.toggle_win(1),
                 Some(KeyCode::Digit3) => self.open_info(el),
+                Some(KeyCode::KeyF) => {
+                    // Winamp's shortcut for the main menu
+                    let at = self.wins[0].window.outer_position().unwrap_or_default();
+                    let items = self.main_menu();
+                    self.open_popup(el, items, at);
+                }
                 _ => {}
             }
             return;
@@ -1301,6 +1514,7 @@ impl ApplicationHandler for App {
             return;
         }
         self.poll_updates(event_loop);
+        self.poll_menus(event_loop);
         let opened = platform::take_opened();
         if !opened.is_empty() {
             // "Open with": these files replace the playlist and start playing
@@ -1359,8 +1573,9 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(&target) = self.ids.get(&id) else { return };
         match target {
-            Target::Popup => return self.popup_event(event_loop, event),
+            Target::Popup => return self.popup_event(event_loop, id, event),
             Target::Info => return self.info_event(event),
+            Target::Prefs => return self.prefs_event(event_loop, event),
             Target::Skin(_) => {}
         }
         let Target::Skin(index) = target else { return };
@@ -1384,6 +1599,10 @@ impl ApplicationHandler for App {
                         if i != index && w.visible {
                             platform::raise(&w.window);
                         }
+                    }
+                    // and its dialogs stay in front of it
+                    for w in self.dialogs() {
+                        platform::raise(w);
                     }
                 }
                 if focused && index == 0 && !self.minimised.is_empty() {
@@ -1517,6 +1736,7 @@ impl App {
             self.player.vis.cycle();
             self.player.vis.clear();
             self.mark_dirty();
+            self.redraw_all();
         } else if kind == Kind::Playlist && {
             let (w, h) = kind.size();
             x >= (w - 20) as f64 && y >= (h - 20) as f64
@@ -1605,11 +1825,49 @@ impl App {
         }
     }
 
-    fn popup_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+    /// Moves the highlight of the menu at `level`, and lets a submenu follow after a short rest
+    fn hover_item(&mut self, level: usize, hit: Option<usize>) {
+        // inside a submenu: the menus around it keep showing the way here
+        for p in &mut self.popups[..level] {
+            if p.hover != p.open {
+                p.hover = p.open;
+                p.window.request_redraw();
+            }
+        }
+        if self.submenu_at.is_some_and(|(l, _, _)| l < level) {
+            self.submenu_at = None;
+        }
+        let p = &mut self.popups[level];
+        if hit == p.hover {
+            return;
+        }
+        p.hover = hit;
+        p.window.request_redraw();
+        self.submenu_at = match hit {
+            Some(i) if p.open != Some(i) && (p.open.is_some() || !p.items[i].sub.is_empty()) => Some((level, i, Instant::now() + SUBMENU_DELAY)),
+            _ => None,
+        };
+    }
+
+    fn choose_item(&mut self, el: &ActiveEventLoop, level: usize, i: usize) {
+        let p = &self.popups[level];
+        if let Some(cmd) = p.items[i].cmd {
+            self.close_popup();
+            self.run_cmd(el, cmd);
+        } else if p.open != Some(i) {
+            self.open_submenu(el, level, i);
+        }
+    }
+
+    fn popup_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(level) = self.popups.iter().position(|p| p.window.id() == id) else { return };
         match event {
             // the system hands focus back and forth while the pop-up opens: ignore that
-            WindowEvent::Focused(false) if self.popup.as_ref().is_some_and(|p| p.opened.elapsed() < Duration::from_millis(400)) => {}
-            WindowEvent::Focused(false) | WindowEvent::CloseRequested => self.close_popup(),
+            WindowEvent::Focused(false) if self.popups[0].opened.elapsed() < Duration::from_millis(400) => {}
+            // it may only have moved to another of the menu's windows
+            WindowEvent::Focused(false) => self.menu_blur = Some(Instant::now()),
+            WindowEvent::Focused(true) => self.menu_blur = None,
+            WindowEvent::CloseRequested => self.close_popup(),
             WindowEvent::RedrawRequested => {
                 let colors = Colors {
                     bg: 0xFFFFFF,
@@ -1618,71 +1876,66 @@ impl App {
                     hot_fg: 0xFFFFFF,
                     border: 0x808080,
                 };
-                let App { popup, font, .. } = self;
-                let Some(p) = popup else { return };
-                let size = p.window.inner_size();
-                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-                p.surface.resize(w, h).ok();
-                let mut pixels = vec![0u32; (w.get() * h.get()) as usize];
-                let mut canvas = Canvas::new(&mut pixels, size.width, size.height, p.window.scale_factor());
-                p.draw(&mut canvas, font.as_ref(), &colors);
-                let Ok(mut buffer) = p.surface.buffer_mut() else { return };
-                buffer.copy_from_slice(&pixels);
-                buffer.present().ok();
+                let font = self.font.as_ref();
+                let Popup { window, surface, items, hover, open, .. } = &mut self.popups[level];
+                present(window, surface, |c| dialogs::draw_menu(items, hover.or(*open), c, font, &colors));
             }
+            // macOS sends mouse moves only to the focused window
+            WindowEvent::CursorEntered { .. } => self.popups[level].window.focus_window(),
+            WindowEvent::CursorLeft { .. } => self.hover_item(level, None),
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(p) = &mut self.popup {
-                    let hit = p.item_at(position.y / p.window.scale_factor());
-                    if hit != p.hover {
-                        p.hover = hit;
-                        p.window.request_redraw();
-                    }
-                }
+                let p = &self.popups[level];
+                let hit = p.item_at(position.y / p.window.scale_factor());
+                self.hover_item(level, hit);
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                let cmd = self.popup.as_ref().and_then(|p| p.hover.and_then(|h| p.items[h].cmd));
-                if let Some(cmd) = cmd {
-                    self.close_popup();
-                    self.run_cmd(el, cmd);
+                if let Some(i) = self.popups[level].hover {
+                    self.choose_item(el, level, i);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Some(p) = &mut self.popup {
-                    let n = p.items.len();
-                    let step = |cur: Option<usize>, d: i32| {
-                        let mut i = cur.map(|c| c as i32).unwrap_or(if d > 0 { -1 } else { n as i32 });
-                        for _ in 0..n {
-                            i = (i + d).rem_euclid(n as i32);
-                            if p.items[i as usize].cmd.is_some() {
-                                return Some(i as usize);
-                            }
-                        }
-                        cur
-                    };
-                    match event.logical_key {
-                        Key::Named(NamedKey::Escape) => self.close_popup(),
-                        Key::Named(NamedKey::ArrowDown) => {
-                            let h = step(p.hover, 1);
-                            p.hover = h;
-                            p.window.request_redraw();
-                        }
-                        Key::Named(NamedKey::ArrowUp) => {
-                            let h = step(p.hover, -1);
-                            p.hover = h;
-                            p.window.request_redraw();
-                        }
-                        Key::Named(NamedKey::Enter) => {
-                            let cmd = p.hover.and_then(|h| p.items[h].cmd);
-                            if let Some(cmd) = cmd {
-                                self.close_popup();
-                                self.run_cmd(el, cmd);
-                            }
-                        }
-                        _ => {}
+                // keys go to the innermost menu that has a highlight, whichever window has the focus
+                let level = self.popups.iter().rposition(|p| p.hover.is_some() && p.open.is_none()).unwrap_or(self.popups.len() - 1);
+                let p = &self.popups[level];
+                match event.logical_key {
+                    Key::Named(NamedKey::Escape) => self.close_popup(),
+                    Key::Named(k @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                        let next = dialogs::step_item(&p.items, p.hover, k == NamedKey::ArrowUp);
+                        self.hover_item(level, next);
+                        // unlike the mouse, the arrow keys open a submenu only on request
+                        self.submenu_at = None;
                     }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        if let Some(i) = p.hover.filter(|&i| !p.items[i].sub.is_empty()) {
+                            self.enter_submenu(el, level, i);
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowLeft) if level > 0 => {
+                        self.close_popups_from(level);
+                        self.popups[level - 1].window.focus_window();
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        if let Some(i) = p.hover {
+                            if p.items[i].sub.is_empty() {
+                                self.choose_item(el, level, i);
+                            } else {
+                                self.enter_submenu(el, level, i);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Opens a submenu from the keyboard, with its first item highlighted
+    fn enter_submenu(&mut self, el: &ActiveEventLoop, level: usize, i: usize) {
+        self.open_submenu(el, level, i);
+        if let Some(p) = self.popups.get_mut(level + 1) {
+            p.hover = dialogs::step_item(&p.items, None, false);
+            p.window.request_redraw();
         }
     }
 
@@ -1751,6 +2004,18 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Draws an unskinned window's contents and shows them
+fn present(window: &Window, surface: &mut Surf, draw: impl FnOnce(&mut Canvas)) {
+    let size = window.inner_size();
+    let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+    surface.resize(w, h).ok();
+    let mut pixels = vec![0u32; (w.get() * h.get()) as usize];
+    draw(&mut Canvas::new(&mut pixels, size.width, size.height, window.scale_factor()));
+    let Ok(mut buffer) = surface.buffer_mut() else { return };
+    buffer.copy_from_slice(&pixels);
+    buffer.present().ok();
 }
 
 fn main() {

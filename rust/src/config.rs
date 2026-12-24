@@ -58,7 +58,19 @@ pub struct Settings {
     pub on_top: bool,
     pub shaded: bool,
     pub pl_size: (i32, i32),
+    /// snap distance in logical pixels, 0 is off
+    pub snap: i32,
+    pub scroll_title: bool,
+    pub track_numbers: bool,
+    /// playlist font size in pixels
+    pub pl_font: i32,
 }
+
+/// Snap distance (webamp uses 15) and playlist font size: limits and steps in Preferences
+pub const SNAP_MAX: i32 = 40;
+pub const SNAP_STEP: i32 = 5;
+pub const FONT_MIN: i32 = 8;
+pub const FONT_MAX: i32 = 20;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -77,13 +89,23 @@ impl Default for Settings {
             on_top: false,
             shaded: false,
             pl_size: (0, 4),
+            snap: 15,
+            scroll_title: true,
+            track_numbers: true,
+            pl_font: 8,
         }
     }
 }
 
 pub fn load_settings() -> Settings {
+    match dir().and_then(|d| fs::read_to_string(d.join("settings.txt")).ok()) {
+        Some(text) => parse_settings(&text),
+        None => Settings::default(),
+    }
+}
+
+fn parse_settings(text: &str) -> Settings {
     let mut s = Settings::default();
-    let Some(text) = dir().and_then(|d| fs::read_to_string(d.join("settings.txt")).ok()) else { return s };
     for line in text.lines() {
         let Some((k, v)) = line.split_once(' ') else { continue };
         let v = v.trim();
@@ -111,6 +133,10 @@ pub fn load_settings() -> Settings {
                     s.pl_size = (a.parse().unwrap_or(0), b.parse().unwrap_or(4));
                 }
             }
+            "snap" => s.snap = v.parse().unwrap_or(s.snap).clamp(0, SNAP_MAX),
+            "scroll_title" => s.scroll_title = v == "1",
+            "track_numbers" => s.track_numbers = v == "1",
+            "pl_font" => s.pl_font = v.parse().unwrap_or(s.pl_font).clamp(FONT_MIN, FONT_MAX),
             _ => {}
         }
     }
@@ -120,9 +146,16 @@ pub fn load_settings() -> Settings {
 pub fn save_settings(s: &Settings) {
     let Some(dir) = dir() else { return };
     let _ = fs::create_dir_all(&dir);
+    let tmp = dir.join("settings.tmp");
+    if fs::write(&tmp, format_settings(s)).is_ok() {
+        let _ = fs::rename(tmp, dir.join("settings.txt"));
+    }
+}
+
+fn format_settings(s: &Settings) -> String {
     let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
-    let text = format!(
-        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\n",
+    format!(
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\n",
         s.volume,
         s.balance,
         s.eq_on as i32,
@@ -138,11 +171,11 @@ pub fn save_settings(s: &Settings) {
         s.shaded as i32,
         s.pl_size.0,
         s.pl_size.1,
-    );
-    let tmp = dir.join("settings.tmp");
-    if fs::write(&tmp, text).is_ok() {
-        let _ = fs::rename(tmp, dir.join("settings.txt"));
-    }
+        s.snap,
+        s.scroll_title as i32,
+        s.track_numbers as i32,
+        s.pl_font,
+    )
 }
 
 pub fn load() -> Option<Saved> {
@@ -177,5 +210,26 @@ pub fn save(s: &Saved) {
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, text).is_ok() {
         let _ = fs::rename(tmp, path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, ..Settings::default() };
+        let back = parse_settings(&format_settings(&s));
+        assert_eq!(format!("{s:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn old_and_bad_settings_get_sane_values() {
+        let s = parse_settings("volume 0.5\n");
+        assert!(s.scroll_title && s.track_numbers);
+        assert_eq!((s.snap, s.pl_font), (15, 8));
+        let s = parse_settings("snap 9999\npl_font 0\n");
+        assert_eq!((s.snap, s.pl_font), (SNAP_MAX, FONT_MIN));
     }
 }

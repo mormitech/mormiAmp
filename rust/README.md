@@ -2,7 +2,7 @@
 
 A Winamp-style player written in Rust, replacing the Electron version. It runs on macOS, Windows and Linux.
 
-- **Skins**: classic `.wsz` skins (drop one on a window, or right-click → Load skin file). Seven skins ship inside the app.
+- **Skins**: classic `.wsz` skins (drop one on a window, or right-click → Skins → Load skin file). Seven skins ship inside the app.
 - **Windows**: main, equalizer and playlist are separate borderless windows that dock and snap to each other. `Ctrl+D` doubles the main window. The layout is remembered.
 - **Audio**: MP3, FLAC, OGG/Vorbis, WAV, AAC/M4A and more (symphonia + cpal). 10-band equalizer (low shelf, 8 peaking, high shelf, like webamp), preamp, volume, balance, spectrum analyzer and oscilloscope.
 - **Playlist**: add files or folders (button, drag and drop, command line), select, remove, crop, sort, reverse, randomize, M3U load/save, double-click to play, remembered between runs.
@@ -26,8 +26,10 @@ Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/web
 | `Ctrl+T` | elapsed / remaining time |
 | `Alt+G` `Alt+E` | equalizer, playlist |
 | `Alt+3` | file info |
+| `Alt+F` | main menu |
+| `Ctrl+P` | preferences |
 
-Right-click any window for the full menu. `Cmd` works like `Ctrl` on macOS.
+Right-click any window for the menu; it is grouped like Winamp's, with Options, Playback, Visualization and Skins submenus. **Preferences** also has the settings that are rarely changed: snap distance, title scrolling, track numbers and the playlist font size. `Cmd` works like `Ctrl` on macOS.
 
 ## Build
 

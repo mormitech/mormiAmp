@@ -42,6 +42,21 @@ pub fn auxiliary_attributes(mut attrs: WindowAttributes, kind: Kind, main: Optio
     attrs
 }
 
+/// Dialogs (File Info, Preferences) belong to the main window and stay above it.
+/// On macOS `raise` does this instead.
+#[allow(unused_variables, unused_mut)]
+pub fn dialog_attributes(mut attrs: WindowAttributes, main: &Window) -> WindowAttributes {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(h)) = main.window_handle().map(|h| h.as_raw()) {
+            attrs = attrs.with_owner_window(h.hwnd.get());
+        }
+    }
+    attrs
+}
+
 /// Adjustments after the window exists.
 #[allow(unused_variables)]
 pub fn after_create(window: &Window, kind: Kind) {

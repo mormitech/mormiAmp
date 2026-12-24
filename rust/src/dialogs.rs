@@ -1,5 +1,5 @@
-//! The two windows that are not skinned: the pop-up (context) menu and the
-//! File Info dialog with editable tags.
+//! Windows that are not skinned: the pop-up (context) menu with its submenus and
+//! the File Info dialog with editable tags. Preferences live in `prefs`.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -19,6 +19,8 @@ pub enum Cmd {
     TogglePl,
     LoadSkin,
     BaseSkin,
+    /// the skin file already in use (its row in the skin list)
+    ReloadSkin,
     Skin(usize),
     Shade,
     TimeElapsed,
@@ -43,24 +45,33 @@ pub enum Cmd {
     FileInfo,
     CheckUpdates,
     AlwaysOnTop,
+    Preferences,
+    SnapLess,
+    SnapMore,
+    ScrollTitle,
+    TrackNumbers,
+    FontSmaller,
+    FontLarger,
 }
 
+#[derive(Clone)]
 pub struct Item {
     pub label: String,
     /// shortcut shown on the right
     pub hint: &'static str,
     pub checked: bool,
-    /// `None` makes this a separator
     pub cmd: Option<Cmd>,
+    /// submenu; an item with neither a command nor a submenu is a separator
+    pub sub: Vec<Item>,
 }
 
 impl Item {
     pub fn new(label: &str, cmd: Cmd) -> Item {
-        Item { label: label.to_string(), hint: "", checked: false, cmd: Some(cmd) }
+        Item { label: label.to_string(), hint: "", checked: false, cmd: Some(cmd), sub: Vec::new() }
     }
 
     pub fn checked(label: &str, cmd: Cmd, on: bool) -> Item {
-        Item { label: label.to_string(), hint: "", checked: on, cmd: Some(cmd) }
+        Item { label: label.to_string(), hint: "", checked: on, cmd: Some(cmd), sub: Vec::new() }
     }
 
     pub fn hint(mut self, h: &'static str) -> Item {
@@ -69,7 +80,19 @@ impl Item {
     }
 
     pub fn sep() -> Item {
-        Item { label: String::new(), hint: "", checked: false, cmd: None }
+        Item { label: String::new(), hint: "", checked: false, cmd: None, sub: Vec::new() }
+    }
+
+    pub fn submenu(label: &str, sub: Vec<Item>) -> Item {
+        Item { label: label.to_string(), hint: "", checked: false, cmd: None, sub }
+    }
+
+    pub fn is_sep(&self) -> bool {
+        self.cmd.is_none() && self.sub.is_empty()
+    }
+
+    fn height(&self) -> f32 {
+        if self.is_sep() { SEP } else { ROW }
     }
 }
 
@@ -83,13 +106,15 @@ pub struct Popup {
     pub surface: Surf,
     pub items: Vec<Item>,
     pub hover: Option<usize>,
+    /// item whose submenu is open
+    pub open: Option<usize>,
     pub opened: std::time::Instant,
 }
 
 impl Popup {
     /// Size of the menu in logical pixels
     pub fn measure(items: &[Item], font: Option<&mut Font>) -> (f32, f32) {
-        let h: f32 = items.iter().map(|i| if i.cmd.is_some() { ROW } else { SEP }).sum::<f32>() + PAD * 2.0;
+        let h: f32 = items.iter().map(Item::height).sum::<f32>() + PAD * 2.0;
         let w = match font {
             Some(f) => items.iter().map(|i| f.width(&i.label, TEXT_PX) + if i.hint.is_empty() { 0.0 } else { f.width(i.hint, TEXT_PX) + 24.0 }).fold(0.0, f32::max) + 52.0,
             None => 200.0,
@@ -101,55 +126,81 @@ impl Popup {
     pub fn item_at(&self, y: f64) -> Option<usize> {
         let mut top = PAD as f64;
         for (i, it) in self.items.iter().enumerate() {
-            let h = if it.cmd.is_some() { ROW } else { SEP } as f64;
+            let h = it.height() as f64;
             if y >= top && y < top + h {
-                return it.cmd.map(|_| i);
+                return (!it.is_sep()).then_some(i);
             }
             top += h;
         }
         None
     }
 
-    pub fn draw(&self, c: &mut Canvas, font: Option<&std::cell::RefCell<Font>>, colors: &Colors) {
-        let mut guard = font.map(|f| f.borrow_mut());
-        let z = c.zoom() as f32;
-        let (w, h) = (c.w, c.h);
-        fill_dev(c, 0, 0, w, h, colors.border);
-        let b = z.round() as i32;
-        let (iw, ih) = (w - 2 * b, h - 2 * b);
-        // the fill helper works in skin pixels, so go through device units
-        fill_dev(c, b, b, iw, ih, colors.bg);
+    /// Top of an item's submenu relative to this menu (logical pixels), so that its first row lines up
+    pub fn sub_top(&self, i: usize) -> f32 {
+        self.items[..i].iter().map(Item::height).sum()
+    }
+}
 
-        let mut top = PAD;
-        for (i, it) in self.items.iter().enumerate() {
-            if it.cmd.is_none() {
-                let y = ((top + SEP / 2.0) * z) as i32;
-                fill_dev(c, (8.0 * z) as i32, y, w - (16.0 * z) as i32, (z.round() as i32).max(1), colors.border);
-                top += SEP;
-                continue;
-            }
-            let hot = self.hover == Some(i);
-            if hot {
-                fill_dev(c, b, (top * z) as i32, iw, (ROW * z) as i32, colors.hot_bg);
-            }
-            let fg = if hot { colors.hot_fg } else { colors.fg };
-            if it.checked {
-                // a small tick
-                let (cx, cy) = ((10.0 * z) as i32, ((top + ROW / 2.0) * z) as i32);
-                for (dx, dy) in [(0, 0), (1, 1), (2, 2), (3, 1), (4, 0), (5, -1), (6, -2)] {
-                    let s = (z.round() as i32).max(1);
-                    fill_dev(c, cx + dx * s, cy + dy * s, s, s, fg);
-                }
-            }
-            if let Some(f) = guard.as_deref_mut() {
-                c.ttf(f, &it.label, 26.0 * z, (top + 13.0) * z, TEXT_PX * z, fg, w as f32 - 6.0 * z);
-                if !it.hint.is_empty() {
-                    let hw = f.width(it.hint, TEXT_PX * z);
-                    c.ttf(f, it.hint, w as f32 - hw - 12.0 * z, (top + 13.0) * z, TEXT_PX * z, fg, w as f32);
-                }
-            }
-            top += ROW;
+/// Next item that can be chosen, wrapping around
+pub fn step_item(items: &[Item], cur: Option<usize>, up: bool) -> Option<usize> {
+    let n = items.len();
+    let mut i = cur.unwrap_or(if up { 0 } else { n.wrapping_sub(1) });
+    for _ in 0..n {
+        i = if up { (i + n - 1) % n } else { (i + 1) % n };
+        if !items[i].is_sep() {
+            return Some(i);
         }
+    }
+    cur
+}
+
+pub fn draw_menu(items: &[Item], lit: Option<usize>, c: &mut Canvas, font: Option<&std::cell::RefCell<Font>>, colors: &Colors) {
+    let mut guard = font.map(|f| f.borrow_mut());
+    let z = c.zoom() as f32;
+    let (w, h) = (c.w, c.h);
+    fill_dev(c, 0, 0, w, h, colors.border);
+    let b = z.round() as i32;
+    let (iw, ih) = (w - 2 * b, h - 2 * b);
+    // the fill helper works in skin pixels, so go through device units
+    fill_dev(c, b, b, iw, ih, colors.bg);
+
+    let mut top = PAD;
+    for (i, it) in items.iter().enumerate() {
+        if it.is_sep() {
+            let y = ((top + SEP / 2.0) * z) as i32;
+            fill_dev(c, (8.0 * z) as i32, y, w - (16.0 * z) as i32, (z.round() as i32).max(1), colors.border);
+            top += SEP;
+            continue;
+        }
+        let hot = lit == Some(i);
+        if hot {
+            fill_dev(c, b, (top * z) as i32, iw, (ROW * z) as i32, colors.hot_bg);
+        }
+        let fg = if hot { colors.hot_fg } else { colors.fg };
+        if it.checked {
+            // a small tick
+            let (cx, cy) = ((10.0 * z) as i32, ((top + ROW / 2.0) * z) as i32);
+            for (dx, dy) in [(0, 0), (1, 1), (2, 2), (3, 1), (4, 0), (5, -1), (6, -2)] {
+                let s = (z.round() as i32).max(1);
+                fill_dev(c, cx + dx * s, cy + dy * s, s, s, fg);
+            }
+        }
+        if !it.sub.is_empty() {
+            // a small triangle pointing right
+            let s = (z.round() as i32).max(1);
+            let (tx, cy) = (w - (14.0 * z) as i32, ((top + ROW / 2.0) * z) as i32);
+            for i in 0..4 {
+                fill_dev(c, tx + i * s, cy - (3 - i) * s, s, (7 - 2 * i) * s, fg);
+            }
+        }
+        if let Some(f) = guard.as_deref_mut() {
+            c.ttf(f, &it.label, 26.0 * z, (top + 13.0) * z, TEXT_PX * z, fg, w as f32 - 6.0 * z);
+            if !it.hint.is_empty() {
+                let hw = f.width(it.hint, TEXT_PX * z);
+                c.ttf(f, it.hint, w as f32 - hw - 12.0 * z, (top + 13.0) * z, TEXT_PX * z, fg, w as f32);
+            }
+        }
+        top += ROW;
     }
 }
 
@@ -364,5 +415,26 @@ impl Info {
             let tw = f.width(s, 12.0 * z) / z;
             text(c, f, s, x + (BTN_W - tw) / 2.0, BTN_Y + 17.0, 12.0, if primary { 0xFFFFFF } else { 0x000000 }, INFO_W);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_skip_separators_and_wrap() {
+        let items = vec![
+            Item::sep(),
+            Item::new("a", Cmd::Play),
+            Item::sep(),
+            Item::submenu("b", vec![Item::new("c", Cmd::Stop)]),
+        ];
+        assert_eq!(step_item(&items, None, false), Some(1));
+        assert_eq!(step_item(&items, Some(1), false), Some(3));
+        assert_eq!(step_item(&items, Some(3), false), Some(1));
+        assert_eq!(step_item(&items, None, true), Some(3));
+        assert_eq!(step_item(&items, Some(1), true), Some(3));
+        assert_eq!(step_item(&[Item::sep()], None, false), None);
     }
 }
