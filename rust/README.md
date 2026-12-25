@@ -48,13 +48,17 @@ On the same computer, let the client start `mormiamp mcp`; it needs no other set
 claude mcp add mormiamp -- /Applications/mormiAmp.app/Contents/MacOS/mormiamp mcp
 ```
 
-From another computer on the local network, use the address shown in **Preferences → General** and the token in `mcp-token.txt` in the settings folder (see below):
+From another computer on the local network, use the address shown in **Preferences → Remote control**:
 
 ```bash
-claude mcp add --transport http mormiamp http://192.168.1.2:47800/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http mormiamp http://192.168.1.2:47800/mcp
 ```
 
-The server only talks to the local network: connections from other than private (or link-local) IPv4 addresses are dropped, and so are requests from web pages. Every request needs the token; delete the file and restart mormiAmp to get a new one. The connection is not encrypted, so use it on networks you trust. The server can be turned off in Preferences; `mcp_port` in `settings.txt` changes the port (edit it while mormiAmp is closed). An update is never installed without a click in the player.
+This computer and the local network (private and link-local IPv4 addresses) connect without a password: any device there can control the player, see the names of your files, edit the tags of the songs in the playlist and save playlist files. Turn the server off in Preferences on a network you do not trust. Use the computer's IP address or its plain name (`my-pc`, `mac-mini.local`); under other names a token is needed. Requests from web pages are refused.
+
+From outside the local network a token is needed. Create one in **Preferences → Remote control**: choose what it may do (control playback, change the playlist, edit tags, change windows and skins, or everything) and how long it is valid, from a day to forever. It is copied to the clipboard; add it with `--header "Authorization: Bearer <token>"`. Copy or remove tokens on the same page. While there is no valid token, connections from outside are dropped. The connection is not encrypted, so reach it through a VPN or an HTTPS proxy rather than an open port on the router. What a VPN, proxy or router passes on under a local address counts as local.
+
+`mcp_port` in `settings.txt` changes the port (edit it while mormiAmp is closed). An update is never installed without a click in the player.
 
 ## Build
 

@@ -6,10 +6,16 @@ use std::{cell::RefCell, sync::Arc};
 use softbuffer::Surface;
 use winit::window::Window;
 
-use crate::{dialogs::Cmd, draw::Canvas, font::Font, vis};
+use crate::{
+    dialogs::Cmd,
+    draw::Canvas,
+    font::Font,
+    tokens::{self, Form},
+    vis,
+};
 
 pub const W: f32 = 480.0;
-pub const H: f32 = 340.0;
+pub const H: f32 = 380.0;
 const SIDE: f32 = 116.0;
 const LEFT: f32 = SIDE + 20.0;
 const ROW: f32 = 24.0;
@@ -22,10 +28,19 @@ pub enum Page {
     Display,
     Playlist,
     Skins,
+    Remote,
 }
 
-pub const PAGES: [(Page, &str); 4] =
-    [(Page::General, "General"), (Page::Display, "Display"), (Page::Playlist, "Playlist"), (Page::Skins, "Skins")];
+pub const PAGES: [(Page, &str); 5] = [
+    (Page::General, "General"),
+    (Page::Display, "Display"),
+    (Page::Playlist, "Playlist"),
+    (Page::Skins, "Skins"),
+    (Page::Remote, "Remote control"),
+];
+
+/// How many tokens fit on their page
+pub const MAX_TOKENS: usize = 6;
 
 /// What the pages show: a copy of the app's current settings
 pub struct Values {
@@ -46,6 +61,11 @@ pub struct Values {
     pub mcp: bool,
     /// its address, or why it is not running
     pub mcp_state: String,
+    /// the tokens: which and until when, what they may do; and what just happened to one
+    pub tokens: Vec<(String, String)>,
+    /// the token being made
+    pub form: Option<Form>,
+    pub token_note: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,6 +91,8 @@ pub enum Control {
     Button(Cmd),
     /// value, smaller, larger
     Stepper(String, Cmd, Cmd),
+    /// a token, what it may do, and its Copy and Remove buttons
+    Token(usize, String),
 }
 
 pub struct Widget {
@@ -84,11 +106,18 @@ impl Widget {
         !matches!(self.control, Control::Heading | Control::Text)
     }
 
+    /// The Copy and Remove buttons of a token
+    fn token_buttons(&self) -> (Rect, Rect) {
+        let r = self.rect;
+        let right = r.x + r.w;
+        (Rect { x: right - 134.0, y: r.y + 7.0, w: 58.0, h: 20.0 }, Rect { x: right - 70.0, y: r.y + 7.0, w: 70.0, h: 20.0 })
+    }
+
     /// The minus and plus buttons of a stepper
     fn step_buttons(&self) -> (Rect, Rect) {
         let r = self.rect;
         let right = r.x + r.w;
-        (Rect { x: right - 96.0, y: r.y + 1.0, w: 22.0, h: r.h - 4.0 }, Rect { x: right - 22.0, y: r.y + 1.0, w: 22.0, h: r.h - 4.0 })
+        (Rect { x: right - 108.0, y: r.y + 1.0, w: 22.0, h: r.h - 4.0 }, Rect { x: right - 22.0, y: r.y + 1.0, w: 22.0, h: r.h - 4.0 })
     }
 }
 
@@ -101,6 +130,7 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
         let (w, h, gap) = match control {
             Control::Heading => (width, 22.0, 0.0),
             Control::Button(_) => (150.0, BTN_H, 8.0),
+            Control::Token(..) => (width, 38.0, 0.0),
             _ => (width, ROW, 0.0),
         };
         if control == Control::Heading && y > 16.0 {
@@ -118,9 +148,6 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
             add("Always on top", Control::Check(v.on_top, Cmd::AlwaysOnTop));
             let snap = if v.snap == 0 { "Off".to_string() } else { format!("{} px", v.snap) };
             add("Snap distance", Control::Stepper(snap, Cmd::SnapLess, Cmd::SnapMore));
-            add("Remote control", Control::Heading);
-            add("MCP server on the local network", Control::Check(v.mcp, Cmd::McpServer));
-            add(&v.mcp_state, Control::Text);
             add("Updates", Control::Heading);
             add(&format!("mormiAmp {}", v.version), Control::Text);
             add(if v.checking { "Checking..." } else { "Check for updates..." }, Control::Button(Cmd::CheckUpdates));
@@ -152,6 +179,34 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
                 add(&label, Control::Radio(on, cmd));
             }
             add("Load skin file...", Control::Button(Cmd::LoadSkin));
+        }
+        Page::Remote if v.form.is_some() => {
+            let f = v.form.unwrap_or_default();
+            add("New token: what it may do", Control::Heading);
+            add("Everything", Control::Check(f.scopes == tokens::ALL, Cmd::TokenScope(tokens::ALL)));
+            for (bit, _, label) in tokens::SCOPES {
+                add(label, Control::Check(f.scopes & bit != 0, Cmd::TokenScope(bit)));
+            }
+            add("Seeing the status, playlist and tags is always included", Control::Text);
+            add("How long", Control::Heading);
+            add("Valid for", Control::Stepper(tokens::LIFETIMES[f.life].1.into(), Cmd::TokenLifeLess, Cmd::TokenLifeMore));
+            let until = f.until(tokens::now()).map_or("Never expires".to_string(), |u| format!("Expires at the end of {} (UTC)", tokens::date(u)));
+            add(&until, Control::Text);
+            add("Create and copy", Control::Button(Cmd::CreateToken));
+            add("Cancel", Control::Button(Cmd::CancelToken));
+        }
+        Page::Remote => {
+            add("MCP server for AI assistants", Control::Heading);
+            add("Let assistants control mormiAmp", Control::Check(v.mcp, Cmd::McpServer));
+            add(&v.mcp_state, Control::Text);
+            add("Tokens for access from outside the local network", Control::Heading);
+            for (i, (name, scopes)) in v.tokens.iter().enumerate() {
+                add(name, Control::Token(i, scopes.clone()));
+            }
+            add(v.token_note.unwrap_or(if v.tokens.is_empty() { "None: only the local network can connect" } else { "The local network needs no token" }), Control::Text);
+            if v.tokens.len() < MAX_TOKENS {
+                add("Create token...", Control::Button(Cmd::NewToken));
+            }
         }
     }
     out
@@ -195,6 +250,16 @@ pub fn hit(page: Page, v: &Values, x: f32, y: f32) -> Option<Hit> {
                 None
             }
         }
+        Control::Token(i, _) => {
+            let (copy, remove) = w.token_buttons();
+            if copy.contains(x, y) {
+                Some(Hit::Run(Cmd::CopyToken(*i)))
+            } else if remove.contains(x, y) {
+                Some(Hit::Run(Cmd::RemoveToken(*i)))
+            } else {
+                None
+            }
+        }
         Control::Heading | Control::Text => None,
     }
 }
@@ -234,7 +299,16 @@ pub fn key_cmd(page: Page, v: &Values, focus: Option<usize>, step: Option<bool>)
     let list = widgets(page, v);
     match (&list.get(focus?)?.control, step) {
         (Control::Check(_, c) | Control::Radio(_, c) | Control::Button(c), None) => Some(*c),
+        (Control::Token(i, _), None) => Some(Cmd::CopyToken(*i)),
         (Control::Stepper(_, less, more), Some(up)) => Some(if up { *more } else { *less }),
+        _ => None,
+    }
+}
+
+/// Command for the Delete key on the focused widget
+pub fn delete_cmd(page: Page, v: &Values, focus: Option<usize>) -> Option<Cmd> {
+    match widgets(page, v).get(focus?)?.control {
+        Control::Token(i, _) => Some(Cmd::RemoveToken(i)),
         _ => None,
     }
 }
@@ -304,6 +378,15 @@ pub fn draw(c: &mut Canvas, font: Option<&RefCell<Font>>, page: Page, focus: Opt
                 framed(c, r, 0xA0A0A0, 0xFAFAFA);
                 text(c, &w.label, r.x + 12.0, base, 0x000000, r.x + r.w);
             }
+            Control::Token(_, scopes) => {
+                let (copy, remove) = w.token_buttons();
+                text(c, &w.label, r.x, r.y + 14.0, 0x000000, copy.x - 4.0);
+                text(c, scopes, r.x, r.y + 30.0, 0x666666, copy.x - 4.0);
+                for (b, label) in [(copy, "Copy"), (remove, "Remove")] {
+                    framed(c, b, 0xA0A0A0, 0xFAFAFA);
+                    text(c, label, b.x + 12.0, b.y + 14.0, 0x000000, b.x + b.w);
+                }
+            }
             Control::Stepper(value, _, _) => {
                 text(c, &w.label, r.x, base, 0x000000, r.x + r.w);
                 let (a, b) = w.step_buttons();
@@ -334,6 +417,14 @@ fn disc(c: &mut Canvas, cx: f32, cy: f32, r: f32, color: u32) {
 mod tests {
     use super::*;
 
+    fn form() -> Values {
+        Values { form: Some(Form::default()), ..values() }
+    }
+
+    fn sample() -> (String, String) {
+        ("0123...cdef, until 2026-12-31".into(), "Playback".into())
+    }
+
     pub fn values() -> Values {
         Values {
             on_top: true,
@@ -353,13 +444,27 @@ mod tests {
             checking: false,
             mcp: true,
             mcp_state: "http://192.168.1.2:47800/mcp".into(),
+            tokens: vec![sample(); MAX_TOKENS],
+            form: None,
+            token_note: Some("Copied"),
         }
     }
 
     #[test]
+    fn a_new_token_is_put_together() {
+        let v = form();
+        let cmds: Vec<Cmd> = widgets(Page::Remote, &v).iter().filter_map(|w| if let Control::Check(_, c) = w.control { Some(c) } else { None }).collect();
+        assert_eq!(cmds.len(), 1 + tokens::SCOPES.len());
+        assert_eq!(cmds[0], Cmd::TokenScope(tokens::ALL));
+        let buttons = widgets(Page::Remote, &v).iter().filter(|w| matches!(w.control, Control::Button(_))).count();
+        assert_eq!(buttons, 2);
+    }
+
+    #[test]
     fn widgets_fit_and_do_not_overlap() {
-        for (page, _) in PAGES {
-            let list = widgets(page, &values());
+        let few = Values { tokens: vec![sample(); MAX_TOKENS - 1], ..values() };
+        for (page, v) in PAGES.iter().map(|p| (p.0, values())).chain([(Page::Remote, few), (Page::Remote, form())]) {
+            let list = widgets(page, &v);
             for (i, w) in list.iter().enumerate() {
                 assert!(w.rect.y + w.rect.h <= H, "{page:?}: {} is cut off", w.label);
                 assert!(w.rect.x + w.rect.w <= W);
@@ -383,6 +488,11 @@ mod tests {
                         let (a, b) = w.step_buttons();
                         assert_eq!(at(a), Some(Hit::Run(*less)));
                         assert_eq!(at(b), Some(Hit::Run(*more)));
+                    }
+                    Control::Token(i, _) => {
+                        let (copy, remove) = w.token_buttons();
+                        assert_eq!(at(copy), Some(Hit::Run(Cmd::CopyToken(*i))));
+                        assert_eq!(at(remove), Some(Hit::Run(Cmd::RemoveToken(*i))));
                     }
                     _ => assert_eq!(at(r), None),
                 }

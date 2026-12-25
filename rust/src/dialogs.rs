@@ -53,6 +53,14 @@ pub enum Cmd {
     FontSmaller,
     FontLarger,
     McpServer,
+    NewToken,
+    TokenScope(u8),
+    TokenLifeLess,
+    TokenLifeMore,
+    CreateToken,
+    CancelToken,
+    CopyToken(usize),
+    RemoveToken(usize),
 }
 
 #[derive(Clone)]
