@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::meta::{self, Meta};
+use crate::{
+    meta::{self, Meta},
+    share::Share,
+};
 
 pub struct Entry {
     pub path: PathBuf,
@@ -169,6 +172,15 @@ impl Playlist {
         self.selected.iter().filter_map(|&i| self.entries.get(i).and_then(|e| e.secs())).sum()
     }
 
+    /// A disk is at another place now
+    pub fn move_disk(&mut self, from: &Path, to: &Path) {
+        for e in &mut self.entries {
+            if let Ok(rest) = e.path.strip_prefix(from) {
+                e.path = to.join(rest);
+            }
+        }
+    }
+
     pub fn set_meta(&mut self, path: &Path, m: &Meta) {
         for e in self.entries.iter_mut().filter(|e| e.path == path) {
             e.meta = Some(m.clone());
@@ -194,9 +206,58 @@ pub fn load_m3u(p: &Path) -> Vec<PathBuf> {
 }
 
 pub fn save_m3u(p: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    fs::write(p, m3u(entries))
+}
+
+fn m3u(entries: &[Entry]) -> String {
     let mut s = String::from("#EXTM3U\n");
     for e in entries {
         s.push_str(&format!("#EXTINF:{},{}\n{}\n", e.secs().map(|v| v as i64).unwrap_or(-1), e.title(), e.path.display()));
     }
+    s
+}
+
+const SHARE: &str = "#MORMIAMP-SHARE:";
+
+/// The app's own playlist, remembered between runs: it also has the addresses of the shares the songs are on.
+/// Playlists saved by the user do not, they may be given to others.
+pub fn save_session(p: &Path, entries: &[Entry], shares: &[Share]) -> std::io::Result<()> {
+    let mut s = m3u(entries);
+    for x in shares.iter().filter(|x| entries.iter().any(|e| e.path.starts_with(&x.mount))) {
+        s.push_str(&format!("{SHARE}{}\t{}\n", x.url, x.mount.display()));
+    }
     fs::write(p, s)
+}
+
+pub fn load_shares(p: &Path) -> Vec<Share> {
+    let text = fs::read_to_string(p).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.strip_prefix(SHARE)?.split_once('\t'))
+        .map(|(url, mount)| Share { mount: mount.into(), url: url.into() })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_keeps_files_that_are_not_there_and_their_share() {
+        let f = std::env::temp_dir().join(format!("mormiamp-test-{}-session.m3u", std::process::id()));
+        let mut pl = Playlist::default();
+        pl.add(vec!["/Volumes/music/a b.mp3".into(), "/nonexistent/c.mp3".into()]);
+        let music = Share { mount: "/Volumes/music".into(), url: "smb://me@nas.local/music".into() };
+        let unused = Share { mount: "/Volumes/video".into(), url: "smb://me@nas.local/video".into() };
+        save_session(&f, &pl.entries, &[music.clone(), unused]).unwrap();
+        assert_eq!(load_m3u(&f), [PathBuf::from("/Volumes/music/a b.mp3"), PathBuf::from("/nonexistent/c.mp3")]);
+        assert_eq!(load_shares(&f), [music]);
+        save_m3u(&f, &pl.entries).unwrap();
+        assert!(!fs::read_to_string(&f).unwrap().contains("smb:"));
+        let _ = fs::remove_file(f);
+
+        pl.move_disk(Path::new("/Volumes/music"), Path::new("/Volumes/music-1"));
+        assert_eq!(pl.entries[0].path, Path::new("/Volumes/music-1/a b.mp3"));
+        assert_eq!(pl.entries[1].path, Path::new("/nonexistent/c.mp3"));
+    }
 }

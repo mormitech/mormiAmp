@@ -2,12 +2,16 @@
 //! shuffle and repeat, glue between the playlist and the audio engine.
 //!
 //! When a song stops because its disk or server went away, the player waits for it
-//! and goes on from the same position. If it does not come back, the player says so
+//! (connecting a network share again if needed) and goes on from the same position. If it does not come back, the player says so
 //! and moves on to songs on other disks.
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{channel, Receiver, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +21,7 @@ use crate::{
     disk,
     meta::{Loader, Meta},
     playlist::{expand, Playlist},
+    share::{self, Share},
     vis::Vis,
 };
 
@@ -39,6 +44,19 @@ struct Adding {
     warned: bool,
 }
 
+/// Waiting for the current song's disk
+struct Recovery {
+    /// where the disk is now, if it moved
+    result: Receiver<Result<Option<PathBuf>, Failure>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
 pub struct Player {
     pub engine: Engine,
     pub pl: Playlist,
@@ -51,8 +69,9 @@ pub struct Player {
     pub info: Option<Meta>,
     rng: u64,
     history: Vec<usize>,
-    /// waiting for the current song's disk
-    recovery: Option<Receiver<Result<(), Failure>>>,
+    recovery: Option<Recovery>,
+    /// the network shares songs in the playlist are on
+    pub shares: Vec<Share>,
     /// the current song was already waited for, and nothing was heard since
     recovered: bool,
     /// disks that did not come back, left out until the user plays something from them
@@ -84,6 +103,7 @@ impl Player {
                 | 1,
             history: Vec::new(),
             recovery: None,
+            shares: Vec::new(),
             recovered: false,
             down: Vec::new(),
             failures: 0,
@@ -166,9 +186,12 @@ impl Player {
     /// Looks for playlist entries whose file is gone; `take_missing` has the answer later
     pub fn find_missing(&mut self) {
         let paths: Vec<PathBuf> = self.pl.entries.iter().map(|e| e.path.clone()).collect();
+        let shares = self.shares.clone();
         let (tx, rx) = channel();
         thread::spawn(move || {
-            let gone = |p: &PathBuf| matches!(p.try_exists(), Ok(false));
+            // songs on a share that is not connected are not gone
+            let away: Vec<Share> = shares.into_iter().filter(|s| share::mounted(s).is_none()).collect();
+            let gone = |p: &PathBuf| !away.iter().any(|s| p.starts_with(&s.mount)) && matches!(disk::spelled(p).try_exists(), Ok(false));
             let _ = tx.send(paths.into_iter().filter(gone).collect());
         });
         self.looking = Some(rx);
@@ -294,41 +317,66 @@ impl Player {
         self.problem = Some((message, Instant::now()));
     }
 
+    fn share_of(&self, path: &Path) -> Option<&Share> {
+        self.shares.iter().find(|s| path.starts_with(&s.mount))
+    }
+
+    fn disk_name(&self, path: &Path) -> String {
+        self.share_of(path).map(Share::label).unwrap_or_else(|| disk::name_of(path))
+    }
+
+    fn learn(&mut self, s: Share) {
+        self.shares.retain(|x| x.mount != s.mount);
+        self.shares.push(s);
+        // the saved playlist has it too
+        self.list_changed = true;
+    }
+
     fn on_failure(&mut self, f: Failure) {
         let Some(path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
             return self.halt();
         };
-        if self.recovered || !self.worth_waiting(f) {
+        if self.recovered || !self.worth_waiting(&path, f) {
             return self.give_up(&path, f);
         }
         self.recovered = true;
-        self.report(format!("Waiting for {}...", disk::name_of(&path)));
-        let (tx, rx) = channel();
+        let share = self.share_of(&path).cloned();
+        let what = if share.is_some() { "Reconnecting to" } else { "Waiting for" };
+        self.report(format!("{what} {}...", self.disk_name(&path)));
+        let (tx, result) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.recovery = Some(Recovery { result, cancel: cancel.clone() });
         thread::spawn(move || {
-            let _ = tx.send(disk::wait_for(&path));
+            let _ = tx.send(share::recover(&path, share.as_ref(), &cancel));
         });
-        self.recovery = Some(rx);
     }
 
     /// Can the song become playable by itself?
-    fn worth_waiting(&self, f: Failure) -> bool {
-        matches!(f, Failure::Read | Failure::Stalled)
+    fn worth_waiting(&self, path: &Path, f: Failure) -> bool {
+        // the files of a share that is not connected are "not found"
+        matches!(f, Failure::Read | Failure::Stalled) || (f == Failure::NotFound && self.share_of(path).is_some())
     }
 
     fn poll_recovery(&mut self) {
-        let Some(rx) = &self.recovery else { return };
-        let result = match rx.try_recv() {
+        let Some(r) = &self.recovery else { return };
+        let result = match r.result.try_recv() {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(Failure::Read),
             Ok(r) => r,
         };
         self.recovery = None;
-        let Some(path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
+        let Some(mut path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
             return self.halt();
         };
         match result {
-            Ok(()) => {
+            Ok(moved) => {
                 self.problem = None;
+                if let (Some(to), Some(s)) = (moved, self.share_of(&path).cloned()) {
+                    self.pl.move_disk(&s.mount, &to);
+                    path = path.strip_prefix(&s.mount).map(|p| to.join(p)).unwrap_or(path);
+                    self.shares.retain(|x| x.mount != s.mount);
+                    self.learn(Share { mount: to, url: s.url });
+                }
                 self.engine.load(path.clone(), self.engine.position());
                 self.engine.set_paused(self.status == Status::Paused);
                 self.request_missing_tags();
@@ -355,7 +403,7 @@ impl Player {
             Failure::NotFound => format!("File not found: {title}"),
             Failure::Denied => format!("No permission to read {title}"),
             Failure::Unsupported => format!("Cannot play {title}"),
-            Failure::Read | Failure::Stalled => format!("Cannot reach {}", disk::name_of(path)),
+            Failure::Read | Failure::Stalled => format!("Cannot reach {}", self.disk_name(path)),
         });
         if matches!(f, Failure::Read | Failure::Stalled) {
             self.down.push(disk::root_of(path));
@@ -446,7 +494,13 @@ impl Player {
                 changed = true;
             }
         }
-        for (path, m) in self.loader.poll() {
+        let read = self.loader.poll();
+        for s in self.loader.take_shares() {
+            if !self.shares.contains(&s) {
+                self.learn(s);
+            }
+        }
+        for (path, m) in read {
             self.pl.set_meta(&path, &m);
             if self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
                 self.info = Some(m);
@@ -517,6 +571,48 @@ mod tests {
             assert!(p.display_title().starts_with("File not found: "), "{}", p.display_title());
             assert!(p.pl.entries[0].failed);
         }
+    }
+
+    /// A share whose server does not exist: no address macOS could connect to, so nothing appears on the screen
+    #[cfg(unix)]
+    #[test]
+    fn a_share_that_cannot_be_connected_is_named() {
+        let mut p = player(&["/Volumes/mormiamp-test/a.mp3"]);
+        p.shares.push(Share { mount: "/Volumes/mormiamp-test".into(), url: "invalid://nas.local/x".into() });
+        p.play_index(0);
+        run(&mut p, "tries", |p| p.recovery.is_some());
+        assert_eq!(p.display_title(), "Reconnecting to mormiamp-test on nas...");
+        run(&mut p, "gives up", |p| p.status == Status::Stopped);
+        assert_eq!(p.display_title(), "Cannot reach mormiamp-test on nas");
+    }
+
+    /// Plays a file on a share (over 30 s long), disconnects the share and plays it again:
+    /// `MORMIAMP_TEST_FILE=<file> cargo test live_reconnect -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn live_reconnect() {
+        let file = std::env::var("MORMIAMP_TEST_FILE").expect("MORMIAMP_TEST_FILE");
+        let mut p = player(&[&file]);
+        p.play_index(0);
+        run(&mut p, "plays, share known", |p| p.position() > 0.5 && p.shares.len() == 1);
+        let s = p.shares[0].clone();
+        p.stop();
+        thread::sleep(Duration::from_millis(500));
+        assert!(std::process::Command::new("umount").arg(&s.mount).status().unwrap().success());
+        assert_eq!(share::mounted(&s), None);
+        println!("{} disconnected", s.label());
+        let t = Instant::now();
+        p.play_index(0);
+        run(&mut p, "reconnecting", |p| p.recovery.is_some());
+        println!("{}", p.display_title());
+        while p.recovery.is_some() && t.elapsed() < Duration::from_secs(60) {
+            p.tick(false);
+            thread::sleep(Duration::from_millis(5));
+        }
+        run(&mut p, "plays again", |p| p.position() > 0.5);
+        println!("playing again {:?} after the click, from {}", t.elapsed(), p.pl.entries[0].path.display());
+        assert!(!p.pl.entries[0].failed);
     }
 
     #[test]

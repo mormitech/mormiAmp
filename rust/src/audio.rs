@@ -104,7 +104,7 @@ struct Source {
 impl Source {
     fn open(path: &Path, io: Arc<Io>) -> io::Result<Source> {
         let (file, meta) = io.run(|| {
-            let f = File::open(path)?;
+            let f = File::open(crate::disk::spelled(path))?;
             let m = f.metadata()?;
             Ok((f, m))
         })?;

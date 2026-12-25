@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::audio::Failure;
 
 /// How long to wait for a disk that does not answer (one that sleeps needs up to 15 s to spin up)
@@ -53,8 +55,27 @@ pub fn name_of(path: &Path) -> String {
     }
 }
 
+/// The same file under the spelling its disk knows. An accented letter is one character or a letter and an
+/// accent; most disks take both, but a share opened by the Mac only finds the one the server has.
+pub fn spelled(path: &Path) -> PathBuf {
+    let missing = |p: &Path| matches!(p.try_exists(), Ok(false));
+    if path.to_str().map_or(true, str::is_ascii) || !missing(path) {
+        return path.into();
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        let as_is = out.join(c);
+        let other = c.as_os_str().to_str().filter(|s| !s.is_ascii() && missing(&as_is)).and_then(|s| {
+            let forms = [s.nfd().collect::<String>(), s.nfc().collect()];
+            forms.into_iter().map(|f| out.join(f)).find(|p| !missing(p))
+        });
+        out = other.unwrap_or(as_is);
+    }
+    if missing(&out) { path.into() } else { out }
+}
+
 fn readable(path: &Path) -> io::Result<()> {
-    File::open(path)?.read(&mut [0u8; 1]).map(|_| ())
+    File::open(spelled(path))?.read(&mut [0u8; 1]).map(|_| ())
 }
 
 /// Waits until the file can be read (again)
@@ -77,6 +98,31 @@ pub fn wait_for(path: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_exist_or_not_are_left_alone() {
+        let f = std::env::temp_dir().join(format!("mormiamp-test-{}-\u{e9}.mp3", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        assert_eq!(spelled(&f), f);
+        // the other spelling leads to the file, whether the disk or `spelled` translates it
+        let other: String = f.to_str().unwrap().nfd().collect();
+        assert!(spelled(Path::new(&other)).exists());
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(spelled(&f), f);
+    }
+
+    /// `MORMIAMP_TEST_FILE=<file with accents on a share> cargo test live_spelling -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_spelling() {
+        let f = std::env::var("MORMIAMP_TEST_FILE").expect("MORMIAMP_TEST_FILE");
+        for p in [f.nfc().collect::<String>(), f.nfd().collect()] {
+            println!("as given: {}, respelled: {}", Path::new(&p).exists(), spelled(Path::new(&p)).exists());
+            assert!(spelled(Path::new(&p)).exists());
+            assert!(crate::audio::probe(Path::new(&p)).is_some());
+            assert!(crate::meta::read(Path::new(&p)).bitrate > 0);
+        }
+    }
 
     #[test]
     fn slow_jobs_are_left_behind() {

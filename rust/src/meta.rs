@@ -15,7 +15,11 @@ use lofty::{
     tag::{Accessor, Tag, TagExt},
 };
 
-use crate::{audio::STALL, disk::root_of};
+use crate::{
+    audio::STALL,
+    disk::{root_of, spelled},
+    share::{self, Share},
+};
 
 #[derive(Clone, Default, Debug)]
 pub struct Meta {
@@ -46,6 +50,7 @@ pub fn is_audio(p: &Path) -> bool {
 }
 
 pub fn read(path: &Path) -> Meta {
+    let path = &spelled(path);
     let mut m = Meta::default();
     let Ok(file) = read_from_path(path) else {
         // the tag reader does not know this file: ask the decoder for the basics
@@ -77,6 +82,7 @@ pub fn read(path: &Path) -> Meta {
 
 /// Writes the editable tag fields back to the file.
 pub fn write(path: &Path, m: &Meta) -> Result<(), String> {
+    let path = &spelled(path);
     let mut file = read_from_path(path).map_err(|e| e.to_string())?;
     if file.primary_tag().is_none() {
         let kind = file.primary_tag_type();
@@ -108,7 +114,7 @@ pub fn write(path: &Path, m: &Meta) -> Result<(), String> {
 
 /// None if the file cannot be opened now: that says nothing about its tags.
 fn read_if_there(path: &Path) -> Option<Meta> {
-    std::fs::File::open(path).ok()?;
+    std::fs::File::open(spelled(path)).ok()?;
     Some(read(path))
 }
 
@@ -120,21 +126,24 @@ pub struct Loader {
     stuck: Vec<Job>,
     reader: fn(&Path) -> Option<Meta>,
     limit: Duration,
+    /// shares the files read so far came from
+    shares: Vec<Share>,
 }
 
 struct Job {
     root: PathBuf,
     /// when the last file was done
     since: Instant,
-    results: Receiver<(PathBuf, Option<Meta>)>,
+    results: Receiver<(PathBuf, Option<Meta>, Option<Share>)>,
 }
 
 impl Job {
     /// Collects what is ready. False when the job is done.
-    fn poll(&mut self, out: &mut Vec<(PathBuf, Meta)>) -> bool {
+    fn poll(&mut self, out: &mut Vec<(PathBuf, Meta)>, shares: &mut Vec<Share>) -> bool {
         loop {
             match self.results.try_recv() {
-                Ok((p, m)) => {
+                Ok((p, m, share)) => {
+                    shares.extend(share);
                     self.since = Instant::now();
                     out.extend(m.map(|m| (p, m)));
                 }
@@ -147,7 +156,7 @@ impl Job {
 
 impl Loader {
     pub fn new() -> Loader {
-        Loader { queue: Vec::new(), busy: None, stuck: Vec::new(), reader: read_if_there, limit: STALL }
+        Loader { queue: Vec::new(), busy: None, stuck: Vec::new(), reader: read_if_there, limit: STALL, shares: Vec::new() }
     }
 
     pub fn request(&mut self, p: PathBuf) {
@@ -156,8 +165,8 @@ impl Loader {
 
     pub fn poll(&mut self) -> Vec<(PathBuf, Meta)> {
         let mut out = Vec::new();
-        self.stuck.retain_mut(|j| j.poll(&mut out));
-        if self.busy.as_mut().is_some_and(|j| !j.poll(&mut out)) {
+        self.stuck.retain_mut(|j| j.poll(&mut out, &mut self.shares));
+        if self.busy.as_mut().is_some_and(|j| !j.poll(&mut out, &mut self.shares)) {
             self.busy = None;
         }
         if self.busy.as_ref().is_some_and(|j| j.since.elapsed() > self.limit) {
@@ -174,13 +183,22 @@ impl Loader {
         out
     }
 
+    /// Shares noticed since the last call
+    pub fn take_shares(&mut self) -> Vec<Share> {
+        std::mem::take(&mut self.shares)
+    }
+
     fn start(&self, root: PathBuf, files: Vec<PathBuf>) -> Job {
         let (tx, results) = channel();
         let reader = self.reader;
         thread::spawn(move || {
+            let mut asked = false;
             for p in files {
                 let m = reader(&p);
-                if tx.send((p, m)).is_err() {
+                // all files of a job are on one disk
+                let share = if m.is_some() && !asked { share::origin(&spelled(&p)) } else { None };
+                asked |= m.is_some();
+                if tx.send((p, m, share)).is_err() {
                     break;
                 }
             }

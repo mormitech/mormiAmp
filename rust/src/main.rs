@@ -18,6 +18,7 @@ mod platform;
 mod player;
 mod playlist;
 mod prefs;
+mod share;
 mod skin;
 mod spline;
 mod ui;
@@ -158,6 +159,7 @@ impl App {
             let files = playlist::load_m3u(&list);
             // not checked: a disk that is not connected now must not empty the saved list
             player.add_known(files);
+            player.shares = playlist::load_shares(&list);
         }
         if let Some(c) = settings.current.filter(|c| *c < player.pl.entries.len()) {
             player.pl.current = Some(c);
@@ -256,7 +258,7 @@ impl App {
     fn persist(&mut self) {
         config::save_settings(&self.settings());
         if let Some(p) = config::playlist_path() {
-            let _ = playlist::save_m3u(&p, &self.player.pl.entries);
+            let _ = playlist::save_session(&p, &self.player.pl.entries, &self.player.shares);
         }
         if !self.wins.is_empty() {
             self.save_layout();
