@@ -123,7 +123,8 @@ struct App {
     next_tick: Instant,
     last_click: Option<(Instant, usize)>,
     last_sec: i64,
-    dropped: Vec<PathBuf>,
+    /// dropped files and the window they fell on
+    dropped: Vec<(Kind, PathBuf)>,
     dirty: bool,
     last_save: Instant,
     info_cursor: (f64, f64),
@@ -1467,13 +1468,15 @@ impl App {
             return;
         }
         let all = std::mem::take(&mut self.dropped);
-        if let Some(skin) = all.iter().find(|p| Self::is_skin(p)).cloned() {
+        if let Some((_, skin)) = all.iter().find(|(_, p)| Self::is_skin(p)) {
             self.load_skin(Some(skin.display().to_string()));
         }
-        let rest: Vec<PathBuf> = all.into_iter().filter(|p| !Self::is_skin(p)).collect();
-        if !rest.is_empty() {
-            self.play_files(rest);
-        }
+        // like Winamp: the playlist window only takes the files in, the others play them
+        let songs = all.into_iter().filter(|(_, p)| !Self::is_skin(p));
+        let (add, play): (Vec<_>, Vec<_>) = songs.partition(|(kind, _)| *kind == Kind::Playlist);
+        let paths = |v: Vec<(Kind, PathBuf)>| v.into_iter().map(|(_, p)| p).collect();
+        self.add_files(paths(add));
+        self.play_files(paths(play));
     }
 }
 
@@ -1610,7 +1613,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.wins[index].window.request_redraw(),
             WindowEvent::DroppedFile(p) => {
                 eprintln!("drop: window {index} file {}", p.display());
-                self.dropped.push(p)
+                self.dropped.push((self.wins[index].kind, p))
             }
             WindowEvent::Focused(focused) => {
                 self.wins[index].focused = focused;

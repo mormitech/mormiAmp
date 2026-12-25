@@ -620,6 +620,27 @@ mod tests {
     }
 
     #[test]
+    fn added_songs_wait_for_their_turn() {
+        let dir = std::env::temp_dir().join(format!("mormiamp-test-{}-added", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("new.mp3"), "x").unwrap();
+        for shuffle in [false, true] {
+            let mut p = player(&["/nonexistent/1.mp3", "/nonexistent/2.mp3"]);
+            p.pl.current = Some(1);
+            p.shuffle = shuffle;
+            // paused: the engine must not give up on the made-up files meanwhile
+            p.status = Status::Paused;
+            p.add(vec![dir.clone()], false);
+            run(&mut p, "added", |p| p.pl.entries.len() == 3);
+            assert_eq!(p.pl.current, Some(1));
+            assert!(p.status == Status::Paused);
+            // the new song is reached by the normal order, or by chance
+            assert!((0..1000).any(|_| p.pick(1) == Some(2)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn songs_on_a_dead_disk_are_skipped_together() {
         let mut p = player(&["/Volumes/dead/a.mp3", "/Volumes/dead/b.mp3", "/Volumes/dead/c.mp3", "/nonexistent/d.mp3"]);
         p.pl.current = Some(0);

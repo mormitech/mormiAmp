@@ -6,6 +6,7 @@ A Winamp-style player written in Rust, replacing the Electron version. It runs o
 - **Windows**: main, equalizer and playlist are separate borderless windows that dock and snap to each other. `Ctrl+D` doubles the main window. The layout is remembered.
 - **Audio**: MP3, FLAC, OGG/Vorbis, WAV, AAC/M4A and more (symphonia + cpal). 10-band equalizer (low shelf, 8 peaking, high shelf, like webamp), preamp, volume, balance, spectrum analyzer and oscilloscope.
 - **Playlist**: add files or folders (button, drag and drop, command line), select, remove, crop, sort, reverse, randomize, M3U load/save, double-click to play, remembered between runs.
+- **Drag and drop**: files and folders dropped on the playlist window are added and wait for their turn, the current song goes on. Dropped on the main window or the equalizer, they are added and play at once.
 - **Network shares and removable disks**: a song goes on where it stopped when its disk answers again. On macOS the player remembers which share a song came from and connects it again when you play it (macOS asks for the password if it is not in the keychain). A song that cannot be played says why in the title and is faded in the playlist.
 - **File info**: double-click the main window's title bar (or MISC → file info) to edit ID3/Vorbis/MP4 tags.
 
