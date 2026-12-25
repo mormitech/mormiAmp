@@ -9,6 +9,7 @@
 mod audio;
 mod config;
 mod dialogs;
+mod disk;
 mod draw;
 mod font;
 mod geom;
@@ -123,8 +124,6 @@ struct App {
     dirty: bool,
     last_save: Instant,
     info_cursor: (f64, f64),
-    /// files given on the command line start playing
-    autoplay: Option<usize>,
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
     update_pending: Option<updater::Release>,
     on_top: bool,
@@ -157,7 +156,8 @@ impl App {
         };
         if let Some(list) = config::playlist_path() {
             let files = playlist::load_m3u(&list);
-            player.add(files);
+            // not checked: a disk that is not connected now must not empty the saved list
+            player.add_known(files);
         }
         if let Some(c) = settings.current.filter(|c| *c < player.pl.entries.len()) {
             player.pl.current = Some(c);
@@ -200,7 +200,6 @@ impl App {
             dirty: false,
             last_save: Instant::now(),
             info_cursor: (0.0, 0.0),
-            autoplay: None,
             update_rx: None,
             update_pending: None,
             on_top: settings.on_top,
@@ -211,8 +210,9 @@ impl App {
         };
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         if !args.is_empty() {
-            app.player.pl.clear();
-            app.autoplay = app.player.add(args);
+            // files given on the command line start playing
+            app.player.clear();
+            app.player.add(args, true);
         }
         app.apply_audio();
         app
@@ -560,16 +560,11 @@ impl App {
 
     /// Loads files and starts playing the first new one
     fn play_files(&mut self, paths: Vec<PathBuf>) {
-        if let Some(first) = self.player.add(paths) {
-            self.player.play_index(first);
-            self.player.pl.reveal(first, rows());
-        }
-        self.after_list_change();
+        self.player.add(paths, true);
     }
 
     fn add_files(&mut self, paths: Vec<PathBuf>) {
-        self.player.add(paths);
-        self.after_list_change();
+        self.player.add(paths, false);
     }
 
     fn after_list_change(&mut self) {
@@ -776,7 +771,7 @@ impl App {
             }
             Act::RemAll | Act::NewList => {
                 self.player.stop();
-                self.player.pl.clear();
+                self.player.clear();
                 self.after_list_change();
             }
             Act::Crop => {
@@ -785,18 +780,7 @@ impl App {
             }
             Act::RemSel => self.remove_selected(),
             Act::RemMisc => {
-                self.player.pl.select_none();
-                let missing: std::collections::BTreeSet<usize> = self
-                    .player
-                    .pl
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !e.path.exists())
-                    .map(|(i, _)| i)
-                    .collect();
-                self.player.pl.selected = missing;
-                self.remove_selected();
+                self.player.find_missing();
             }
             Act::InvSel => self.player.pl.invert(),
             Act::SelZero => self.player.pl.select_none(),
@@ -1181,7 +1165,8 @@ impl App {
         if let Some(i) = self.info.take() {
             self.ids.remove(&i.window.id());
         }
-        let m = meta::read(&path);
+        let p = path.clone();
+        let m = disk::within(Duration::from_secs(3), move || meta::read(&p)).unwrap_or_default();
         let Some((window, surface)) = self.dialog_window(el, "File Info", INFO_W, INFO_H) else { return };
         self.ids.insert(window.id(), Target::Info);
         self.info = Some(Info::new(window, surface, path, m));
@@ -1196,10 +1181,11 @@ impl App {
     fn save_info(&mut self) {
         let Some(info) = &mut self.info else { return };
         let m = info.collect();
-        match meta::write(&info.path, &m) {
-            Ok(()) => {
+        let path = info.path.clone();
+        let saved = disk::within(Duration::from_secs(10), move || meta::write(&path, &m).map(|()| meta::read(&path)));
+        match saved.unwrap_or_else(|| Err("the disk does not answer".into())) {
+            Ok(fresh) => {
                 let path = info.path.clone();
-                let fresh = meta::read(&path);
                 self.player.pl.set_meta(&path, &fresh);
                 if self.player.pl.current.and_then(|c| self.player.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
                     self.player.info = Some(fresh);
@@ -1504,9 +1490,6 @@ impl ApplicationHandler for App {
         self.create(event_loop, Kind::Playlist, origin.0 + pl.dx as f64, origin.1 + pl.dy as f64, pl.visible);
         self.st.eq_visible = eq.visible;
         self.st.pl_visible = pl.visible;
-        if let Some(i) = self.autoplay.take() {
-            self.player.play_index(i);
-        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1518,11 +1501,8 @@ impl ApplicationHandler for App {
         let opened = platform::take_opened();
         if !opened.is_empty() {
             // "Open with": these files replace the playlist and start playing
-            self.player.pl.clear();
-            if let Some(i) = self.player.add(opened) {
-                self.player.play_index(i);
-            }
-            self.after_list_change();
+            self.player.clear();
+            self.player.add(opened, true);
         }
         self.process_dropped();
         let now = Instant::now();
@@ -1531,6 +1511,14 @@ impl ApplicationHandler for App {
             self.next_tick = now + Duration::from_millis(if playing { 16 } else { 100 });
             let before = self.player.pl.current;
             let changed = self.player.tick(self.st.doubled);
+            if let Some(missing) = self.player.take_missing() {
+                let gone = |e: &playlist::Entry| missing.contains(&e.path);
+                self.player.pl.selected = (0..self.player.pl.entries.len()).filter(|&i| gone(&self.player.pl.entries[i])).collect();
+                self.remove_selected();
+            }
+            if self.player.take_list_changed() {
+                self.after_list_change();
+            }
             if before != self.player.pl.current {
                 self.mark_dirty();
                 if let Some(c) = self.player.pl.current {

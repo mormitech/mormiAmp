@@ -534,6 +534,9 @@ fn playlist(c: &mut Canvas, k: &Skin, v: &View) {
             c.fill(12, ry, w - 32, rh, k.pl_selected_bg);
         }
         let color = if list.current == Some(i) { k.pl_current } else { k.pl_normal };
+        // a song that could not be played is half faded
+        let bg = if list.selected.contains(&i) { k.pl_selected_bg } else { k.pl_normal_bg };
+        let color = if e.failed { ((color >> 1) & 0x7f7f7f) + ((bg >> 1) & 0x7f7f7f) } else { color };
         let time = e.secs().map(mmss).unwrap_or_default();
         let name = if v.numbers { format!("{}. {}", i + 1, e.title()) } else { e.title() };
         if let Some(f) = v.font {

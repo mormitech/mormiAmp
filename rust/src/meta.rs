@@ -3,8 +3,9 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::mpsc::{channel, Receiver, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 
 use lofty::{
@@ -13,6 +14,8 @@ use lofty::{
     read_from_path,
     tag::{Accessor, Tag, TagExt},
 };
+
+use crate::{audio::STALL, disk::root_of};
 
 #[derive(Clone, Default, Debug)]
 pub struct Meta {
@@ -103,32 +106,117 @@ pub fn write(path: &Path, m: &Meta) -> Result<(), String> {
     tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
 }
 
-/// One worker thread reading tags for playlist entries, results polled by the UI.
+/// None if the file cannot be opened now: that says nothing about its tags.
+fn read_if_there(path: &Path) -> Option<Meta> {
+    std::fs::File::open(path).ok()?;
+    Some(read(path))
+}
+
+/// Reads tags for playlist entries in the background, results polled by the UI. One thread at a time, with
+/// the files of one disk; when that disk does not answer, the thread is left behind and another disk gets its turn.
 pub struct Loader {
-    jobs: Sender<PathBuf>,
-    results: Receiver<(PathBuf, Meta)>,
+    queue: Vec<PathBuf>,
+    busy: Option<Job>,
+    stuck: Vec<Job>,
+    reader: fn(&Path) -> Option<Meta>,
+    limit: Duration,
+}
+
+struct Job {
+    root: PathBuf,
+    /// when the last file was done
+    since: Instant,
+    results: Receiver<(PathBuf, Option<Meta>)>,
+}
+
+impl Job {
+    /// Collects what is ready. False when the job is done.
+    fn poll(&mut self, out: &mut Vec<(PathBuf, Meta)>) -> bool {
+        loop {
+            match self.results.try_recv() {
+                Ok((p, m)) => {
+                    self.since = Instant::now();
+                    out.extend(m.map(|m| (p, m)));
+                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
 }
 
 impl Loader {
     pub fn new() -> Loader {
-        let (jobs, rx) = channel::<PathBuf>();
+        Loader { queue: Vec::new(), busy: None, stuck: Vec::new(), reader: read_if_there, limit: STALL }
+    }
+
+    pub fn request(&mut self, p: PathBuf) {
+        self.queue.push(p);
+    }
+
+    pub fn poll(&mut self) -> Vec<(PathBuf, Meta)> {
+        let mut out = Vec::new();
+        self.stuck.retain_mut(|j| j.poll(&mut out));
+        if self.busy.as_mut().is_some_and(|j| !j.poll(&mut out)) {
+            self.busy = None;
+        }
+        if self.busy.as_ref().is_some_and(|j| j.since.elapsed() > self.limit) {
+            self.stuck.extend(self.busy.take());
+        }
+        if self.busy.is_none() {
+            let free = |p: &PathBuf| self.stuck.iter().all(|j| j.root != root_of(p));
+            if let Some(root) = self.queue.iter().find(|p| free(p)).map(|p| root_of(p)) {
+                let (files, rest) = std::mem::take(&mut self.queue).into_iter().partition(|p| root_of(p) == root);
+                self.queue = rest;
+                self.busy = Some(self.start(root, files));
+            }
+        }
+        out
+    }
+
+    fn start(&self, root: PathBuf, files: Vec<PathBuf>) -> Job {
         let (tx, results) = channel();
+        let reader = self.reader;
         thread::spawn(move || {
-            while let Ok(p) = rx.recv() {
-                let m = read(&p);
+            for p in files {
+                let m = reader(&p);
                 if tx.send((p, m)).is_err() {
                     break;
                 }
             }
         });
-        Loader { jobs, results }
+        Job { root, since: Instant::now(), results }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_disk_does_not_hold_up_the_others() {
+        fn reader(p: &Path) -> Option<Meta> {
+            if p.starts_with("/Volumes/dead") {
+                thread::sleep(Duration::from_millis(300));
+            }
+            Some(Meta::default())
+        }
+        let mut l = Loader { reader, limit: Duration::from_millis(50), ..Loader::new() };
+        for p in ["/Volumes/dead/1.mp3", "/Volumes/dead/2.mp3", "/a.mp3", "/b.mp3"] {
+            l.request(p.into());
+        }
+        let mut order = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while order.len() < 4 && Instant::now() < end {
+            order.extend(l.poll().into_iter().map(|(p, _)| p.display().to_string()));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(order, ["/a.mp3", "/b.mp3", "/Volumes/dead/1.mp3", "/Volumes/dead/2.mp3"]);
     }
 
-    pub fn request(&self, p: PathBuf) {
-        let _ = self.jobs.send(p);
-    }
-
-    pub fn poll(&self) -> Vec<(PathBuf, Meta)> {
-        self.results.try_iter().collect()
+    #[test]
+    fn a_missing_file_has_no_tags_to_remember() {
+        assert!(read_if_there(Path::new("/nonexistent/x.mp3")).is_none());
     }
 }

@@ -1,19 +1,25 @@
 //! Audio engine: a decoder thread (symphonia) fills a queue, the cpal output
 //! callback drains it through the equaliser, volume and balance, and keeps a
 //! copy of the last samples around for the spectrum display.
+//!
+//! Every track gets its own decoder thread. Opening or reading a file on a network
+//! share whose server is gone can block for minutes and cannot be interrupted, so
+//! such a thread is abandoned: it no longer owns the queue and ends when the system
+//! lets go of it, while the next track plays on a new one.
 
 use std::{
     collections::VecDeque,
     f32::consts::PI,
     fs::File,
-    path::PathBuf,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::{channel, Receiver, Sender, TryRecvError},
+        mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cpal::{
@@ -25,17 +31,116 @@ use symphonia::core::{
     codecs::{Decoder, DecoderOptions},
     errors::Error as SymError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
-    io::MediaSourceStream,
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
     units::Time,
 };
 
 pub const VIS_LEN: usize = 1024;
+/// A single open or read that takes longer than this is a stall
+pub const STALL: Duration = Duration::from_secs(8);
+/// Abandoned decoder threads allowed before new tracks are refused
+const MAX_WORKERS: usize = 64;
 const EQ_FREQS: [f32; 10] = [60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0];
+
+/// Why a track cannot be played (any further)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    NotFound,
+    Denied,
+    /// not audio, or a format we do not know
+    Unsupported,
+    /// the system reported a read error
+    Read,
+    /// the disk or server does not answer
+    Stalled,
+}
+
+impl From<&io::Error> for Failure {
+    fn from(e: &io::Error) -> Failure {
+        match e.kind() {
+            io::ErrorKind::NotFound => Failure::NotFound,
+            io::ErrorKind::PermissionDenied => Failure::Denied,
+            _ => Failure::Read,
+        }
+    }
+}
+
+/// What a decoder thread is doing with its file: since when the current operation runs, and the last error
+#[derive(Default)]
+struct Io {
+    since: Mutex<Option<Instant>>,
+    error: Mutex<Option<Failure>>,
+}
+
+impl Io {
+    fn run<T>(&self, op: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        *self.since.lock().unwrap() = Some(Instant::now());
+        let r = op();
+        *self.since.lock().unwrap() = None;
+        if let Err(e) = &r {
+            if e.kind() != io::ErrorKind::Interrupted {
+                *self.error.lock().unwrap() = Some(e.into());
+            }
+        }
+        r
+    }
+
+    fn stalled(&self) -> bool {
+        self.since.lock().unwrap().is_some_and(|t| t.elapsed() > STALL)
+    }
+}
+
+/// A file that keeps `Io` up to date. The decoder library reports a lost connection and the end of
+/// the file alike; this tells them apart.
+struct Source {
+    file: File,
+    len: Option<u64>,
+    seekable: bool,
+    io: Arc<Io>,
+}
+
+impl Source {
+    fn open(path: &Path, io: Arc<Io>) -> io::Result<Source> {
+        let (file, meta) = io.run(|| {
+            let f = File::open(path)?;
+            let m = f.metadata()?;
+            Ok((f, m))
+        })?;
+        Ok(Source { file, len: meta.is_file().then_some(meta.len()), seekable: meta.is_file(), io })
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Source { file, io, .. } = self;
+        io.run(|| file.read(buf))
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        // moves the offset only: it does not touch the disk, and a bad position is not a disk error
+        self.file.seek(to)
+    }
+}
+
+impl MediaSource for Source {
+    fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
 
 #[derive(Default)]
 struct Queue {
+    /// which `load` the contents belong to; a decoder thread with another number must not touch them
+    gen: u64,
+    failure: Option<Failure>,
     /// interleaved stereo at the device rate
     buf: VecDeque<f32>,
     /// frames played since `base`
@@ -44,6 +149,13 @@ struct Queue {
     base: f64,
     /// decoder reached the end of the file
     eof: bool,
+}
+
+impl Queue {
+    /// Drops whatever was queued: it belongs to the old position. A failure stays, there is no decoder any more.
+    fn restart(&mut self, base: f64) {
+        *self = Queue { gen: self.gen, base, failure: self.failure, ..Queue::default() };
+    }
 }
 
 struct Shared {
@@ -63,16 +175,17 @@ fn f(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Relaxed))
 }
 
-enum Cmd {
-    Load(PathBuf, f64),
-    Seek(f64),
-    Stop,
-}
-
 pub struct Engine {
     shared: Arc<Shared>,
-    tx: Sender<Cmd>,
+    current: Mutex<Option<Worker>>,
+    workers: Arc<()>,
     _stream: Option<cpal::Stream>,
+}
+
+/// The decoder thread that owns the queue
+struct Worker {
+    seek: Sender<f64>,
+    io: Arc<Io>,
 }
 
 impl Engine {
@@ -115,46 +228,69 @@ impl Engine {
             _ => None,
         };
 
-        let (tx, rx) = channel();
-        let sh = shared.clone();
-        thread::spawn(move || decoder_thread(sh, rx));
-        Engine { shared, tx, _stream: stream }
+        Engine { shared, current: Mutex::new(None), workers: Arc::new(()), _stream: stream }
     }
 
     pub fn load(&self, path: PathBuf, start: f64) {
-        self.shared.finished.store(false, Relaxed);
-        {
-            let mut q = self.shared.queue.lock().unwrap();
-            q.buf.clear();
-            q.played = 0;
-            q.base = start;
-            q.eof = false;
-        }
+        let gen = self.take_queue(start);
         self.shared.playing.store(true, Relaxed);
-        let _ = self.tx.send(Cmd::Load(path, start));
+        if Arc::strong_count(&self.workers) > MAX_WORKERS {
+            self.shared.queue.lock().unwrap().failure = Some(Failure::Stalled);
+            return;
+        }
+        let (seek, rx) = channel();
+        let io = Arc::new(Io::default());
+        *self.current.lock().unwrap() = Some(Worker { seek, io: io.clone() });
+        let (sh, alive) = (self.shared.clone(), self.workers.clone());
+        thread::spawn(move || {
+            let _alive = alive;
+            decoder_thread(&sh, gen, &path, start, rx, io);
+        });
+    }
+
+    /// Empties the queue and takes it away from the decoder thread that filled it
+    fn take_queue(&self, base: f64) -> u64 {
+        *self.current.lock().unwrap() = None;
+        let mut q = self.shared.queue.lock().unwrap();
+        self.shared.finished.store(false, Relaxed);
+        *q = Queue { gen: q.gen + 1, base, ..Queue::default() };
+        q.gen
     }
 
     pub fn seek(&self, secs: f64) {
-        self.shared.finished.store(false, Relaxed);
         {
             let mut q = self.shared.queue.lock().unwrap();
-            q.buf.clear();
-            q.played = 0;
-            q.base = secs;
-            q.eof = false;
+            self.shared.finished.store(false, Relaxed);
+            q.restart(secs);
         }
-        let _ = self.tx.send(Cmd::Seek(secs));
+        if let Some(w) = &*self.current.lock().unwrap() {
+            let _ = w.seek.send(secs);
+        }
     }
 
     pub fn stop(&self) {
         self.shared.playing.store(false, Relaxed);
-        self.shared.finished.store(false, Relaxed);
-        let mut q = self.shared.queue.lock().unwrap();
-        q.buf.clear();
-        q.played = 0;
-        q.base = 0.0;
-        q.eof = false;
-        let _ = self.tx.send(Cmd::Stop);
+        self.take_queue(0.0);
+    }
+
+    /// Why the track cannot go on, once everything decoded before that was played.
+    /// The position stays where the sound stopped.
+    pub fn take_failure(&self) -> Option<Failure> {
+        let stalled = self.current.lock().unwrap().as_ref().is_some_and(|w| w.io.stalled());
+        let failure = {
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.buf.len() >= 2 {
+                return None;
+            }
+            q.failure.take().or(stalled.then_some(Failure::Stalled))?
+        };
+        self.take_queue(self.position());
+        Some(failure)
+    }
+
+    /// Something of the current track was heard since it was loaded or last sought
+    pub fn sounding(&self) -> bool {
+        self.shared.queue.lock().unwrap().played > 0
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -375,8 +511,13 @@ struct Track {
     last: [f32; 2],
 }
 
-fn open(path: &PathBuf) -> Option<Track> {
-    let file = File::open(path).ok()?;
+fn open(path: &Path, io: &Arc<Io>) -> Result<Track, Failure> {
+    let file = Source::open(path, io.clone()).map_err(|e| Failure::from(&e))?;
+    // a format error may only be the consequence of a read error
+    decode(path, file).ok_or_else(|| io.error.lock().unwrap().take().unwrap_or(Failure::Unsupported))
+}
+
+fn decode(path: &Path, file: Source) -> Option<Track> {
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -400,8 +541,8 @@ fn open(path: &PathBuf) -> Option<Track> {
 }
 
 /// Duration (s), sample rate and channel count as the decoder sees them. Used when the tag reader cannot parse a file.
-pub fn probe(path: &std::path::Path) -> Option<(f64, u32, u8)> {
-    let t = open(&path.to_path_buf())?;
+pub fn probe(path: &Path) -> Option<(f64, u32, u8)> {
+    let t = open(path, &Arc::default()).ok()?;
     let track = t.format.default_track()?;
     let p = &track.codec_params;
     let secs = match (p.n_frames, p.sample_rate) {
@@ -412,19 +553,19 @@ pub fn probe(path: &std::path::Path) -> Option<(f64, u32, u8)> {
 }
 
 impl Track {
-    /// Decodes the next packet into the queue. False at the end of the stream.
-    fn pump(&mut self, sh: &Shared) -> bool {
+    /// Decodes the next packet. None at the end of the stream.
+    fn pump(&mut self, out_rate: u32) -> Option<Vec<f32>> {
         let packet = loop {
             match self.format.next_packet() {
                 Ok(p) if p.track_id() == self.id => break p,
                 Ok(_) => continue,
-                Err(_) => return false,
+                Err(_) => return None,
             }
         };
         let decoded = match self.decoder.decode(&packet) {
             Ok(d) => d,
-            Err(SymError::DecodeError(_)) => return true,
-            Err(_) => return false,
+            Err(SymError::DecodeError(_)) => return Some(Vec::new()),
+            Err(_) => return None,
         };
         let spec = *decoded.spec();
         let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
@@ -438,12 +579,12 @@ impl Track {
             .collect();
 
         let mut out = Vec::with_capacity(frames.len() * 2 + 8);
-        if self.rate == sh.rate {
+        if self.rate == out_rate {
             for fr in &frames {
                 out.extend_from_slice(fr);
             }
         } else {
-            let ratio = self.rate as f64 / sh.rate as f64;
+            let ratio = self.rate as f64 / out_rate as f64;
             let mut seq = Vec::with_capacity(frames.len() + 1);
             seq.push(self.last);
             seq.extend_from_slice(&frames);
@@ -458,77 +599,67 @@ impl Track {
             self.pos -= (seq.len() - 1) as f64;
             self.last = *seq.last().unwrap();
         }
-        sh.queue.lock().unwrap().buf.extend(out);
-        true
+        Some(out)
     }
 }
 
-fn decoder_thread(sh: Arc<Shared>, rx: Receiver<Cmd>) {
-    let mut track: Option<Track> = None;
+/// Plays one file into the queue until another `load` takes the queue away.
+fn decoder_thread(sh: &Shared, gen: u64, path: &Path, start: f64, seeks: Receiver<f64>, io: Arc<Io>) {
+    // the queue, as long as it is still ours
+    let own = || Some(sh.queue.lock().unwrap()).filter(|q| q.gen == gen);
+    let fail = |f: Failure| {
+        if let Some(mut q) = own() {
+            q.failure = Some(f);
+        }
+    };
+
+    let mut track = match open(path, &io) {
+        Ok(t) => t,
+        Err(f) => return fail(f),
+    };
+    if start > 0.0 {
+        seek(&mut track, start);
+    }
     let limit = sh.rate as usize * 2; // about a second of stereo
+    let mut ended = false;
+    let mut decoded = start > 0.0;
     loop {
-        let cmd = if track.is_some() {
-            match rx.try_recv() {
-                Ok(c) => Some(c),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => return,
+        // only the last of several seeks matters
+        if let Some(s) = seeks.try_iter().last() {
+            match own() {
+                Some(mut q) => q.restart(s),
+                None => return,
             }
-        } else {
-            match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => return,
-            }
-        };
-
-        match cmd {
-            Some(Cmd::Load(path, start)) => {
-                reset(&sh, start);
-                track = open(&path);
-                match &mut track {
-                    Some(t) => {
-                        if start > 0.0 {
-                            seek(t, start);
-                        }
-                    }
-                    None => {
-                        // unplayable: treat as finished so the playlist moves on
-                        let mut q = sh.queue.lock().unwrap();
-                        q.eof = true;
-                    }
-                }
-            }
-            Some(Cmd::Seek(s)) => {
-                reset(&sh, s);
-                if let Some(t) = &mut track {
-                    seek(t, s);
-                }
-            }
-            Some(Cmd::Stop) => {
-                reset(&sh, 0.0);
-                track = None;
-            }
-            None => {}
+            seek(&mut track, s);
+            ended = false;
+            decoded = true;
         }
-
-        if let Some(t) = &mut track {
-            let len = sh.queue.lock().unwrap().buf.len();
-            if len >= limit {
-                thread::sleep(Duration::from_millis(8));
-            } else if !t.pump(&sh) {
-                sh.queue.lock().unwrap().eof = true;
-                track = None;
+        let Some(len) = own().map(|q| q.buf.len()) else { return };
+        if ended || len >= limit {
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        let samples = track.pump(sh.rate);
+        let Some(mut q) = own() else { return };
+        match samples {
+            Some(s) => {
+                decoded |= !s.is_empty();
+                q.buf.extend(s);
+            }
+            None => {
+                if let Some(f) = io.error.lock().unwrap().take() {
+                    q.failure = Some(f);
+                    return;
+                }
+                if !decoded {
+                    q.failure = Some(Failure::Unsupported);
+                    return;
+                }
+                q.eof = true;
+                ended = true;
             }
         }
     }
-}
-
-/// Drops whatever was queued: it belongs to the old position
-fn reset(sh: &Shared, base: f64) {
-    let mut q = sh.queue.lock().unwrap();
-    q.buf.clear();
-    q.played = 0;
-    q.base = base;
-    q.eof = false;
 }
 
 fn seek(t: &mut Track, secs: f64) {
@@ -536,4 +667,112 @@ fn seek(t: &mut Track, secs: f64) {
     t.decoder.reset();
     t.pos = 0.0;
     t.last = [0.0; 2];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn silence(name: &str, secs: usize) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mormiamp-test-{}-{name}.wav", std::process::id()));
+        let n = (44100 * 4 * secs) as u32;
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + n).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend([1, 0, 2, 0]);
+        b.extend(44100u32.to_le_bytes());
+        b.extend((44100u32 * 4).to_le_bytes());
+        b.extend([4, 0, 16, 0]);
+        b.extend(b"data");
+        b.extend(n.to_le_bytes());
+        b.resize(44 + n as usize, 0);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            queue: Mutex::default(),
+            volume: AtomicU32::new(0),
+            balance: AtomicU32::new(0),
+            eq_on: AtomicBool::new(false),
+            eq: Default::default(),
+            eq_version: AtomicU32::new(0),
+            playing: AtomicBool::new(true),
+            finished: AtomicBool::new(false),
+            vis: Mutex::new((vec![0.0; VIS_LEN], 0)),
+            rate: 44100,
+        })
+    }
+
+    /// An engine without a sound device: nothing drains the queue
+    fn silent_engine() -> Engine {
+        Engine { shared: shared(), current: Mutex::new(None), workers: Arc::new(()), _stream: None }
+    }
+
+    fn wait(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < limit, "timed out: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn failures_are_told_apart() {
+        let e = silent_engine();
+        let mut got = None;
+        e.load(PathBuf::from("/nonexistent/x.mp3"), 0.0);
+        wait("missing", Duration::from_secs(5), || { got = e.take_failure(); got.is_some() });
+        assert_eq!(got, Some(Failure::NotFound));
+
+        let junk = std::env::temp_dir().join(format!("mormiamp-test-{}-junk.mp3", std::process::id()));
+        std::fs::write(&junk, b"this is not audio").unwrap();
+        e.load(junk.clone(), 0.0);
+        wait("junk", Duration::from_secs(5), || { got = e.take_failure(); got.is_some() });
+        assert_eq!(got, Some(Failure::Unsupported));
+        let _ = std::fs::remove_file(junk);
+    }
+
+    /// Opening a FIFO nobody writes to blocks, just like a file on a dead share
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_file_does_not_stop_the_next_one() {
+        let fifo = std::env::temp_dir().join(format!("mormiamp-test-{}-fifo.mp3", std::process::id()));
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let good = silence("after-block", 3);
+        let e = silent_engine();
+        e.load(fifo.clone(), 7.0);
+        wait("stall noticed", STALL + Duration::from_secs(3), || e.take_failure() == Some(Failure::Stalled));
+        assert_eq!(e.position(), 7.0, "the position is kept for a retry");
+        e.load(good.clone(), 0.0);
+        wait("good file decodes", Duration::from_secs(5), || e.shared.queue.lock().unwrap().buf.len() > 1000);
+        // the blocked thread wakes up late and must leave the new track's queue alone
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+        thread::sleep(Duration::from_millis(200));
+        assert!(e.take_failure().is_none());
+        assert_eq!(e.shared.queue.lock().unwrap().failure, None);
+        let _ = std::fs::remove_file(fifo);
+        let _ = std::fs::remove_file(good);
+    }
+
+    #[test]
+    fn a_read_error_is_not_the_end_of_the_song() {
+        let io = Io::default();
+        assert!(io.run(|| Err::<(), _>(io::Error::from_raw_os_error(5))).is_err());
+        assert_eq!(io.error.lock().unwrap().take(), Some(Failure::Read));
+    }
+
+    #[test]
+    fn seeking_back_after_the_end_plays_again() {
+        let good = silence("seek", 1);
+        let e = silent_engine();
+        e.load(good.clone(), 0.5);
+        wait("end", Duration::from_secs(5), || e.shared.queue.lock().unwrap().eof);
+        e.seek(0.0);
+        wait("plays again", Duration::from_secs(5), || e.shared.queue.lock().unwrap().buf.len() > 60_000);
+        let _ = std::fs::remove_file(good);
+    }
 }

@@ -1,10 +1,20 @@
 //! Playback logic: current track, play / pause / stop, next / previous,
 //! shuffle and repeat, glue between the playlist and the audio engine.
+//!
+//! When a song stops because its disk or server went away, the player waits for it
+//! and goes on from the same position. If it does not come back, the player says so
+//! and moves on to songs on other disks.
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{channel, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
 
 use crate::{
-    audio::Engine,
+    audio::{Engine, Failure},
+    disk,
     meta::{Loader, Meta},
     playlist::{expand, Playlist},
     vis::Vis,
@@ -15,6 +25,18 @@ pub enum Status {
     Stopped,
     Playing,
     Paused,
+}
+
+/// How long a message replaces the title of a playing song
+const NOTICE: Duration = Duration::from_secs(6);
+
+/// Files being looked up on a disk before they enter the playlist
+struct Adding {
+    files: Receiver<Vec<PathBuf>>,
+    play: bool,
+    from: PathBuf,
+    since: Instant,
+    warned: bool,
 }
 
 pub struct Player {
@@ -29,6 +51,19 @@ pub struct Player {
     pub info: Option<Meta>,
     rng: u64,
     history: Vec<usize>,
+    /// waiting for the current song's disk
+    recovery: Option<Receiver<Result<(), Failure>>>,
+    /// the current song was already waited for, and nothing was heard since
+    recovered: bool,
+    /// disks that did not come back, left out until the user plays something from them
+    down: Vec<PathBuf>,
+    /// songs that failed since the last one that played
+    failures: usize,
+    problem: Option<(String, Instant)>,
+    adding: Vec<Adding>,
+    looking: Option<Receiver<Vec<PathBuf>>>,
+    missing: Option<Vec<PathBuf>>,
+    list_changed: bool,
 }
 
 impl Player {
@@ -48,6 +83,15 @@ impl Player {
                 .unwrap_or(1)
                 | 1,
             history: Vec::new(),
+            recovery: None,
+            recovered: false,
+            down: Vec::new(),
+            failures: 0,
+            problem: None,
+            adding: Vec::new(),
+            looking: None,
+            missing: None,
+            list_changed: false,
         }
     }
 
@@ -58,19 +102,93 @@ impl Player {
         self.rng as usize
     }
 
-    /// Adds files and folders; returns the index of the first new entry
-    pub fn add(&mut self, paths: Vec<PathBuf>) -> Option<usize> {
-        let files = expand(paths);
-        if files.is_empty() {
-            return None;
-        }
+    /// Adds files and folders, and plays the first of them if asked to. They are looked up in the
+    /// background and show up in a later `tick`.
+    pub fn add(&mut self, paths: Vec<PathBuf>, play: bool) {
+        let Some(from) = paths.first().cloned() else { return };
+        let (tx, files) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(expand(paths));
+        });
+        self.adding.push(Adding { files, play, from, since: Instant::now(), warned: false });
+    }
+
+    /// Adds files as they are, without looking whether they exist
+    pub fn add_known(&mut self, files: Vec<PathBuf>) -> usize {
         for f in &files {
             self.loader.request(f.clone());
         }
-        Some(self.pl.add(files))
+        self.list_changed = true;
+        self.pl.add(files)
     }
 
+    /// Empties the playlist, including what is still being added
+    pub fn clear(&mut self) {
+        self.pl.clear();
+        self.history.clear();
+        self.adding.clear();
+    }
+
+    /// True once after the playlist got new entries
+    pub fn take_list_changed(&mut self) -> bool {
+        std::mem::take(&mut self.list_changed)
+    }
+
+    fn poll_adding(&mut self) {
+        let mut i = 0;
+        while i < self.adding.len() {
+            match self.adding[i].files.try_recv() {
+                Ok(files) => {
+                    let play = self.adding.remove(i).play;
+                    if !files.is_empty() {
+                        let first = self.add_known(files);
+                        if play {
+                            self.play_index(first);
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.adding.remove(i);
+                }
+                Err(TryRecvError::Empty) => {
+                    let a = &mut self.adding[i];
+                    if !a.warned && a.since.elapsed() > Duration::from_secs(3) {
+                        a.warned = true;
+                        let m = format!("Waiting for {}...", disk::name_of(&a.from));
+                        self.report(m);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Looks for playlist entries whose file is gone; `take_missing` has the answer later
+    pub fn find_missing(&mut self) {
+        let paths: Vec<PathBuf> = self.pl.entries.iter().map(|e| e.path.clone()).collect();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let gone = |p: &PathBuf| matches!(p.try_exists(), Ok(false));
+            let _ = tx.send(paths.into_iter().filter(gone).collect());
+        });
+        self.looking = Some(rx);
+    }
+
+    pub fn take_missing(&mut self) -> Option<Vec<PathBuf>> {
+        self.missing.take()
+    }
+
+    /// Plays an entry because the user wants it: whatever failed before gets another chance
     pub fn play_index(&mut self, i: usize) {
+        self.down.clear();
+        self.failures = 0;
+        self.problem = None;
+        self.start(i);
+    }
+
+    fn start(&mut self, i: usize) {
+        self.recovery = None;
+        self.recovered = false;
         let Some(e) = self.pl.entries.get(i) else { return };
         if let Some(c) = self.pl.current {
             if c != i {
@@ -116,6 +234,13 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        self.problem = None;
+        self.halt();
+    }
+
+    /// Stops, but keeps the message that says why
+    fn halt(&mut self) {
+        self.recovery = None;
         self.engine.stop();
         self.status = Status::Stopped;
         self.vis.clear();
@@ -161,6 +286,95 @@ impl Player {
             }
             None => self.stop(),
         }
+    }
+
+    // --- songs that cannot be played ---
+
+    fn report(&mut self, message: String) {
+        self.problem = Some((message, Instant::now()));
+    }
+
+    fn on_failure(&mut self, f: Failure) {
+        let Some(path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
+            return self.halt();
+        };
+        if self.recovered || !self.worth_waiting(f) {
+            return self.give_up(&path, f);
+        }
+        self.recovered = true;
+        self.report(format!("Waiting for {}...", disk::name_of(&path)));
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(disk::wait_for(&path));
+        });
+        self.recovery = Some(rx);
+    }
+
+    /// Can the song become playable by itself?
+    fn worth_waiting(&self, f: Failure) -> bool {
+        matches!(f, Failure::Read | Failure::Stalled)
+    }
+
+    fn poll_recovery(&mut self) {
+        let Some(rx) = &self.recovery else { return };
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Failure::Read),
+            Ok(r) => r,
+        };
+        self.recovery = None;
+        let Some(path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
+            return self.halt();
+        };
+        match result {
+            Ok(()) => {
+                self.problem = None;
+                self.engine.load(path.clone(), self.engine.position());
+                self.engine.set_paused(self.status == Status::Paused);
+                self.request_missing_tags();
+            }
+            Err(f) => self.give_up(&path, f),
+        }
+    }
+
+    fn request_missing_tags(&mut self) {
+        for e in self.pl.entries.iter().filter(|e| e.meta.is_none()) {
+            self.loader.request(e.path.clone());
+        }
+    }
+
+    /// Says why the current song does not play and goes on with the next one that may
+    fn give_up(&mut self, path: &Path, f: Failure) {
+        let failed = self.pl.current;
+        let mut title = String::new();
+        if let Some(e) = failed.and_then(|c| self.pl.entries.get_mut(c)) {
+            e.failed = true;
+            title = e.title();
+        }
+        self.report(match f {
+            Failure::NotFound => format!("File not found: {title}"),
+            Failure::Denied => format!("No permission to read {title}"),
+            Failure::Unsupported => format!("Cannot play {title}"),
+            Failure::Read | Failure::Stalled => format!("Cannot reach {}", disk::name_of(path)),
+        });
+        if matches!(f, Failure::Read | Failure::Stalled) {
+            self.down.push(disk::root_of(path));
+        }
+        self.failures += 1;
+        let n = self.pl.entries.len();
+        if self.status == Status::Playing && self.failures < n {
+            // shuffle picks at random, so it gets more attempts to find a disk that works
+            for _ in 0..if self.shuffle { n * 4 } else { n } {
+                let Some(i) = self.pick(1) else { break };
+                if !self.down.contains(&disk::root_of(&self.pl.entries[i].path)) {
+                    return self.start(i);
+                }
+                self.pl.current = Some(i);
+            }
+        }
+        // Play tries the same song again
+        self.pl.current = failed;
+        self.halt();
     }
 
     pub fn next(&mut self) {
@@ -212,6 +426,26 @@ impl Player {
     /// Call regularly. Returns true if something visible changed.
     pub fn tick(&mut self, doubled: bool) -> bool {
         let mut changed = false;
+        self.poll_adding();
+        if let Some(found) = self.looking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.looking = None;
+            self.missing = Some(found);
+        }
+        if let Some(f) = self.engine.take_failure() {
+            self.on_failure(f);
+            changed = true;
+        }
+        if self.recovery.is_some() {
+            self.poll_recovery();
+            changed |= self.recovery.is_none();
+        } else if self.status == Status::Playing && self.engine.sounding() {
+            self.recovered = false;
+            self.failures = 0;
+            if let Some(e) = self.pl.current.and_then(|c| self.pl.entries.get_mut(c)).filter(|e| e.failed) {
+                e.failed = false;
+                changed = true;
+            }
+        }
         for (path, m) in self.loader.poll() {
             self.pl.set_meta(&path, &m);
             if self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
@@ -220,7 +454,10 @@ impl Player {
             changed = true;
         }
         if self.engine.take_finished() {
-            self.next_n(1);
+            match self.pick(1) {
+                Some(i) => self.start(i),
+                None => self.stop(),
+            }
             changed = true;
         }
         if self.status == Status::Playing {
@@ -232,6 +469,11 @@ impl Player {
 
     /// The title shown in the marquee
     pub fn display_title(&self) -> String {
+        if let Some((m, since)) = &self.problem {
+            if self.status == Status::Stopped || self.recovery.is_some() || since.elapsed() < NOTICE {
+                return m.clone();
+            }
+        }
         match self.pl.current.and_then(|c| self.pl.entries.get(c).map(|e| (c, e))) {
             Some((i, e)) if self.status != Status::Stopped => {
                 let t = match self.duration() {
@@ -242,5 +484,63 @@ impl Player {
             }
             _ => "mormiAmp".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(files: &[&str]) -> Player {
+        let mut p = Player::new();
+        p.engine.set_volume(0.0);
+        p.add_known(files.iter().map(PathBuf::from).collect());
+        p
+    }
+
+    fn run(p: &mut Player, what: &str, ok: impl Fn(&Player) -> bool) {
+        let t = Instant::now();
+        while !ok(p) {
+            assert!(t.elapsed() < Duration::from_secs(10), "timed out: {what}: {}", p.display_title());
+            p.tick(false);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_list_of_missing_files_stops_even_with_repeat() {
+        for shuffle in [false, true] {
+            let mut p = player(&["/nonexistent/a.mp3", "/nonexistent/b.mp3", "/nonexistent/c.mp3"]);
+            (p.repeat, p.shuffle) = (true, shuffle);
+            p.play_index(0);
+            run(&mut p, "stops", |p| p.status == Status::Stopped);
+            assert!(p.display_title().starts_with("File not found: "), "{}", p.display_title());
+            assert!(p.pl.entries[0].failed);
+        }
+    }
+
+    #[test]
+    fn songs_on_a_dead_disk_are_skipped_together() {
+        let mut p = player(&["/Volumes/dead/a.mp3", "/Volumes/dead/b.mp3", "/Volumes/dead/c.mp3", "/nonexistent/d.mp3"]);
+        p.pl.current = Some(0);
+        p.status = Status::Playing;
+        p.give_up(Path::new("/Volumes/dead/a.mp3"), Failure::Stalled);
+        if cfg!(unix) {
+            assert_eq!(p.pl.current, Some(3));
+        }
+    }
+
+    #[test]
+    fn a_dead_disk_with_nothing_else_stops_at_the_song_that_failed() {
+        let mut p = player(&["/Volumes/dead/a.mp3", "/Volumes/dead/b.mp3"]);
+        p.repeat = true;
+        p.pl.current = Some(1);
+        p.status = Status::Playing;
+        p.give_up(Path::new("/Volumes/dead/b.mp3"), Failure::Stalled);
+        assert!(p.status == Status::Stopped);
+        assert_eq!(p.pl.current, Some(1));
+        assert!(p.display_title().starts_with("Cannot reach "));
+        p.stop();
+        assert_eq!(p.display_title(), "mormiAmp");
     }
 }

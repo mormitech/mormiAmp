@@ -11,6 +11,8 @@ use crate::meta::{self, Meta};
 pub struct Entry {
     pub path: PathBuf,
     pub meta: Option<Meta>,
+    /// it could not be played the last time
+    pub failed: bool,
 }
 
 impl Entry {
@@ -54,7 +56,8 @@ pub fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         } else if meta::is_audio(p) {
             out.push(p.to_path_buf());
         } else if p.extension().map(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8")).unwrap_or(false) {
-            out.extend(load_m3u(p));
+            // files that are not there now stay in the list: their disk may only be disconnected
+            out.extend(load_m3u(p).into_iter().filter(|q| meta::is_audio(q)));
         }
     }
     let mut out = Vec::new();
@@ -68,7 +71,7 @@ impl Playlist {
     pub fn add(&mut self, paths: Vec<PathBuf>) -> usize {
         let first = self.entries.len();
         for path in paths {
-            self.entries.push(Entry { path, meta: None });
+            self.entries.push(Entry { path, meta: None, failed: false });
         }
         first
     }
@@ -173,18 +176,18 @@ impl Playlist {
     }
 }
 
+/// The files a playlist names, whether they exist or not
 pub fn load_m3u(p: &Path) -> Vec<PathBuf> {
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     fs::read_to_string(p)
         .map(|t| {
             t.lines()
                 .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://"))
                 .map(|l| {
                     let q = PathBuf::from(l);
                     if q.is_absolute() { q } else { dir.join(q) }
                 })
-                .filter(|q| q.is_file())
                 .collect()
         })
         .unwrap_or_default()
