@@ -23,6 +23,7 @@ mod prefs;
 mod share;
 mod skin;
 mod spline;
+mod tokens;
 mod ui;
 mod updater;
 mod vis;
@@ -140,6 +141,13 @@ struct App {
     /// the MCP server: whether it is wanted, its port, and the running server or why there is none
     mcp_on: bool,
     mcp_port: u16,
+    /// tokens for MCP clients outside the local network
+    mcp_tokens: Vec<tokens::Token>,
+    /// the token being put together in Preferences
+    token_form: Option<tokens::Form>,
+    token_note: Option<&'static str>,
+    /// kept: on Linux what was copied goes away with it
+    clipboard: Option<arboard::Clipboard>,
     mcp: Result<mcp::Server, String>,
     /// how MCP requests reach the app, and the ones waiting
     remote: mcp::Remote,
@@ -222,6 +230,10 @@ impl App {
             resize: None,
             mcp_on: settings.mcp,
             mcp_port: settings.mcp_port,
+            mcp_tokens: tokens::load(),
+            token_form: None,
+            token_note: None,
+            clipboard: None,
             mcp: Err(String::new()),
             remote,
             jobs,
@@ -748,6 +760,41 @@ impl App {
                 self.mcp_on = !self.mcp_on;
                 self.start_mcp();
             }
+            Cmd::NewToken => {
+                self.token_note = None;
+                self.token_form = Some(tokens::Form::default());
+            }
+            Cmd::CancelToken => self.token_form = None,
+            Cmd::TokenScope(bits) => {
+                if let Some(f) = &mut self.token_form {
+                    // "Everything" has all the bits: it fills in what is missing before it clears
+                    f.scopes = if f.scopes & bits == bits { f.scopes & !bits } else { f.scopes | bits };
+                }
+            }
+            Cmd::TokenLifeLess | Cmd::TokenLifeMore => {
+                if let Some(f) = &mut self.token_form {
+                    f.life = if cmd == Cmd::TokenLifeMore { (f.life + 1).min(tokens::LIFETIMES.len() - 1) } else { f.life.saturating_sub(1) };
+                }
+            }
+            Cmd::CreateToken => {
+                if let Some(f) = self.token_form.take().filter(|_| self.mcp_tokens.len() < prefs::MAX_TOKENS) {
+                    if let Some(t) = f.create() {
+                        self.mcp_tokens.push(t);
+                        self.tokens_changed();
+                        self.copy_token(self.mcp_tokens.len() - 1);
+                    }
+                }
+            }
+            Cmd::CopyToken(i) => self.copy_token(i),
+            Cmd::RemoveToken(i) => {
+                let sure = "Remove this token? Assistants that use it from outside the local network can no longer connect.";
+                if i < self.mcp_tokens.len() && self.update_dialog(rfd::MessageLevel::Warning, sure, rfd::MessageButtons::YesNo) {
+                    self.mcp_tokens.remove(i);
+                    self.token_note = Some("Removed");
+                    self.tokens_changed();
+                }
+                self.release_input();
+            }
             Cmd::CheckUpdates => {
                 if self.update_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -771,6 +818,25 @@ impl App {
         }
         self.mark_dirty();
         self.redraw_all();
+    }
+
+    fn tokens_changed(&mut self) {
+        if let Err(e) = tokens::save(&self.mcp_tokens) {
+            // what the file has is what counts after a restart
+            self.mcp_tokens = tokens::load();
+            self.update_dialog(rfd::MessageLevel::Error, &format!("Could not save the tokens: {e}"), rfd::MessageButtons::Ok);
+        }
+        self.start_mcp();
+    }
+
+    fn copy_token(&mut self, i: usize) {
+        let Some(t) = self.mcp_tokens.get(i).cloned() else { return };
+        let t = t.secret;
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let copied = self.clipboard.as_mut().is_some_and(|c| c.set_text(t).is_ok());
+        self.token_note = Some(if copied { "The token is on the clipboard" } else { "Could not copy; it is in mcp-tokens.txt in the settings folder" });
     }
 
     fn set_vis(&mut self, m: vis::Mode) {
@@ -1050,6 +1116,8 @@ impl App {
             p.window.focus_window();
             return;
         }
+        self.token_note = None;
+        self.token_form = None;
         let Some((window, surface)) = self.dialog_window(el, "mormiAmp Preferences", prefs::W, prefs::H) else { return };
         self.ids.insert(window.id(), Target::Prefs);
         self.prefs = Some(prefs::Prefs { window, surface, page: prefs::Page::General, focus: None, cursor: (0.0, 0.0) });
@@ -1078,6 +1146,9 @@ impl App {
             version: updater::VERSION,
             checking: self.update_rx.is_some(),
             mcp: self.mcp_on,
+            tokens: self.mcp_tokens.iter().map(|t| t.describe(tokens::now())).collect(),
+            form: self.token_form,
+            token_note: self.token_note,
             mcp_state: self.mcp.as_ref().map_or_else(|e| e.clone(), |s| s.url()),
         }
     }
@@ -1120,12 +1191,17 @@ impl App {
                 Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
                     run = prefs::key_cmd(p.page, &values, p.focus, Some(k == NamedKey::ArrowRight));
                 }
+                Key::Named(NamedKey::Delete | NamedKey::Backspace) => run = prefs::delete_cmd(p.page, &values, p.focus),
                 Key::Named(NamedKey::Space | NamedKey::Enter) if !event.repeat => run = prefs::key_cmd(p.page, &values, p.focus, None),
                 _ => return,
             },
             _ => return,
         }
         p.window.request_redraw();
+        if matches!(run, Some(Cmd::NewToken | Cmd::CreateToken | Cmd::CancelToken | Cmd::RemoveToken(_))) {
+            // the page is about to have other controls
+            p.focus = None;
+        }
         if let Some(cmd) = run {
             self.run_cmd(el, cmd);
         }

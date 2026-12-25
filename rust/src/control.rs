@@ -20,7 +20,7 @@ use crate::{
     meta,
     player::Status,
     playlist::{self, Entry},
-    prefs, ui,
+    prefs, tokens, ui,
     ui::Btn,
     updater,
     vis::Mode,
@@ -233,6 +233,21 @@ pub fn tools() -> Vec<Value> {
         ),
         tool("quit", Change, "Closes mormiAmp. The playlist and settings are kept.", json!({}), &[]),
     ]
+}
+
+/// The permissions a call needs
+pub fn scope(name: &str, args: &Value) -> u8 {
+    match name {
+        "check_for_updates" if args["offer_install"] == true => tokens::APP,
+        "get_version" | "check_for_updates" | "get_status" | "get_playlist" | "get_track_info" => 0,
+        "play" | "pause" | "stop" | "next" | "previous" | "seek" | "set_volume" | "set_balance" | "set_play_mode" | "set_equalizer" => tokens::PLAYBACK,
+        // opening files also plays them, unless they are only added
+        "open_files" if args["mode"] != "add" && !args.is_null() => tokens::PLAYLIST | tokens::PLAYBACK,
+        "remove_tracks" | "remove_missing_tracks" | "clear_playlist" | "open_files" | "move_track" | "sort_playlist" | "save_playlist" => tokens::PLAYLIST,
+        "edit_track_tags" => tokens::TAGS,
+        "set_display" | "set_skin" | "quit" => tokens::APP,
+        _ => u8::MAX,
+    }
 }
 
 /// The answer when the app is not running, for tools that should not start it
@@ -468,7 +483,7 @@ impl App {
         // the old one gives the port back first
         self.mcp = Err("Off".into());
         if self.mcp_on {
-            self.mcp = Server::start(self.mcp_port, self.remote.clone());
+            self.mcp = Server::start(self.mcp_port, self.mcp_tokens.clone(), self.remote.clone());
         }
     }
 
@@ -742,6 +757,9 @@ mod tests {
         let all = tools();
         for t in &all {
             let name = t["name"].as_str().unwrap();
+            let needs = scope(name, &json!({}));
+            assert_ne!(needs, u8::MAX, "{name}");
+            assert_eq!(needs == 0, t["annotations"]["readOnlyHint"] == true, "{name}");
             assert_eq!(all.iter().filter(|x| x["name"] == name).count(), 1, "{name}");
             for r in t["inputSchema"]["required"].as_array().unwrap() {
                 assert!(t["inputSchema"]["properties"].get(r.as_str().unwrap()).is_some(), "{name}: {r}");

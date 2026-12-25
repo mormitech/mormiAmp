@@ -1,17 +1,15 @@
 //! MCP (Model Context Protocol) server: lets AI assistants control the player.
 //!
-//! The running app answers HTTP on the local network ("streamable HTTP", one JSON answer per
-//! POST). Connections from other addresses are dropped unread, and every request needs the
-//! token from the settings folder. `mormiamp mcp` is the same server on stdin / stdout for
-//! clients that start a command: it hands the calls to the running app, and starts it if needed.
+//! The running app answers HTTP ("streamable HTTP", one JSON answer per POST). This computer and
+//! the local network just connect; others need a token made in Preferences, and are dropped
+//! unread while there is none. `mormiamp mcp` is the same server on stdin / stdout for clients
+//! that start a command: it hands the calls to the running app, and starts it if needed.
 //!
 //! What the tools do is in `control`.
 
 use std::{
-    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    path::PathBuf,
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -25,13 +23,19 @@ use std::{
 use serde_json::{json, Value};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
-use crate::{config, control, updater, App};
+use crate::{
+    config, control,
+    tokens::{self, Token},
+    updater, App,
+};
 
 /// Protocol versions this server speaks, newest first
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_HEAD: u64 = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+/// Of those from outside, so that they cannot keep the local network out
+const MAX_OUTSIDE: usize = 8;
 /// How long the app may take to get to a request: a modal dialog holds it up
 const APP_PATIENCE: Duration = Duration::from_secs(20);
 
@@ -88,8 +92,8 @@ fn tool_result(id: &Value, r: Result<Value, String>) -> Value {
     )
 }
 
-/// Answers one message. None for notifications, which get no answer.
-fn answer(msg: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Option<Value> {
+/// Answers one message from a client with these permissions. None for notifications, which get no answer.
+fn answer(msg: &Value, scopes: u8, call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Option<Value> {
     let Some(method) = msg["method"].as_str() else {
         // an answer to a request; this server makes none
         let is_answer = msg.get("result").is_some() || msg.get("error").is_some();
@@ -113,7 +117,7 @@ fn answer(msg: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Value, Strin
             )
         }
         "ping" => reply(id, json!({})),
-        "tools/list" => reply(id, json!({"tools": control::tools()})),
+        "tools/list" => reply(id, json!({"tools": control::tools().into_iter().filter(|t| may(scopes, &t["name"], &Value::Null)).collect::<Vec<_>>()})),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let none = json!({});
@@ -121,11 +125,17 @@ fn answer(msg: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Value, Strin
             let tools = control::tools();
             match tools.iter().find(|t| t["name"] == name) {
                 None => error(id, -32602, &format!("Unknown tool: {name}")),
+                Some(t) if !may(scopes, &t["name"], args) => tool_result(id, Err(format!("This token does not permit {name}"))),
                 Some(t) => tool_result(id, check(&t["inputSchema"], args, "arguments").and_then(|()| call(name, args))),
             }
         }
         _ => error(id, -32601, &format!("Method not found: {method}")),
     })
+}
+
+fn may(scopes: u8, tool: &Value, args: &Value) -> bool {
+    let needed = control::scope(tool.as_str().unwrap_or(""), args);
+    needed & scopes == needed
 }
 
 /// Checks a value against the parts of JSON Schema the tools use
@@ -172,38 +182,6 @@ fn check(schema: &Value, v: &Value, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-// --- token ---
-
-fn token_path() -> Option<PathBuf> {
-    Some(config::dir()?.join("mcp-token.txt"))
-}
-
-fn read_token() -> Option<String> {
-    let t = fs::read_to_string(token_path()?).ok()?.trim().to_string();
-    (t.len() >= 32).then_some(t)
-}
-
-/// The secret clients must send. Made on the first run and kept, so clients are set up once.
-fn token() -> Result<String, String> {
-    if let Some(t) = read_token() {
-        return Ok(t);
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
-    let t: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let path = token_path().ok_or("No settings folder")?;
-    if let Some(d) = path.parent() {
-        let _ = fs::create_dir_all(d);
-    }
-    let _ = fs::remove_file(&path);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&path).and_then(|mut f| writeln!(f, "{t}")).map_err(|e| format!("Cannot save the MCP token: {e}"))?;
-    Ok(t)
-}
-
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
@@ -216,6 +194,37 @@ fn is_local(ip: IpAddr) -> bool {
         IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),
         IpAddr::V6(a) => a.is_loopback(),
     }
+}
+
+/// Is the `Host` header an address or a name of the local network? A web page can point a domain of its own at
+/// this computer and then send requests without an origin check getting in the way, but such a name has a dot.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((n, port)) if port.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => host,
+    };
+    match name.parse::<Ipv4Addr>() {
+        Ok(ip) => is_local(ip.into()),
+        Err(_) => {
+            let name = name.to_ascii_lowercase();
+            let plain = name.strip_suffix(".local").unwrap_or(&name);
+            !plain.is_empty() && plain.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }
+    }
+}
+
+impl Access {
+    /// The permissions of a token, if it is one and still valid
+    fn scopes(&self, secret: &str) -> Option<u8> {
+        self.tokens.iter().find(|t| same(secret, &t.secret)).filter(|t| t.valid(tokens::now())).map(|t| t.scopes)
+    }
+}
+
+/// Who may use the server
+struct Access {
+    /// for clients that are not on the local network
+    tokens: Vec<Token>,
+    is_local: fn(IpAddr) -> bool,
 }
 
 /// This computer's address on the local network. Nothing is sent: it asks which address would be used.
@@ -239,11 +248,11 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(port: u16, remote: Remote) -> Result<Server, String> {
-        Server::serve(port, token()?, move |name, args| control::call(&remote, name, args))
+    pub fn start(port: u16, tokens: Vec<Token>, remote: Remote) -> Result<Server, String> {
+        Server::serve(port, Access { tokens, is_local }, move |name, args| control::call(&remote, name, args))
     }
 
-    fn serve(port: u16, token: String, call: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> Result<Server, String> {
+    fn serve(port: u16, access: Access, call: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> Result<Server, String> {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| match e.kind() {
             io::ErrorKind::AddrInUse => format!("Not running: port {port} is in use"),
             _ => format!("Not running: {e}"),
@@ -251,7 +260,8 @@ impl Server {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let shared = Arc::new((token, call));
+        let shared = Arc::new((access, call));
+        let outside = Arc::new(());
         let thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopped.load(Relaxed) {
@@ -262,12 +272,21 @@ impl Server {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                if !stream.peer_addr().is_ok_and(|a| is_local(a.ip())) || Arc::strong_count(&shared) > MAX_CONNECTIONS {
+                let Ok(peer) = stream.peer_addr() else { continue };
+                let local = (shared.0.is_local)(peer.ip());
+                let guest = (!local).then(|| outside.clone());
+                let full = if local {
+                    Arc::strong_count(&shared) - Arc::strong_count(&outside) > MAX_CONNECTIONS
+                } else {
+                    !shared.0.tokens.iter().any(|t| t.valid(tokens::now())) || Arc::strong_count(&outside) > MAX_OUTSIDE + 1
+                };
+                if full {
                     continue;
                 }
                 let shared = shared.clone();
                 thread::spawn(move || {
-                    let _ = connection(stream, &shared.0, &shared.1);
+                    let _guest = guest;
+                    let _ = connection(stream, local, &shared.0, &shared.1);
                 });
             }
         });
@@ -290,10 +309,10 @@ impl Drop for Server {
 }
 
 /// One request, one answer
-fn connection(mut stream: TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> io::Result<()> {
+fn connection(mut stream: TcpStream, local: bool, access: &Access, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let (status, body) = respond(&stream, token, call)?;
+    let (status, body) = respond(&stream, local, access, call)?;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let allow = if status.starts_with("405") { "Allow: POST\r\n" } else { "" };
     write!(
@@ -305,7 +324,7 @@ fn connection(mut stream: TcpStream, token: &str, call: &dyn Fn(&str, &Value) ->
 
 type Answer = (&'static str, Option<Value>);
 
-fn respond(stream: &TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> io::Result<Answer> {
+fn respond(stream: &TcpStream, local: bool, access: &Access, call: &dyn Fn(&str, &Value) -> Result<Value, String>) -> io::Result<Answer> {
     let fail = |status, message: &str| Ok((status, Some(error(&Value::Null, -32600, message))));
     let mut head = BufReader::new(stream).take(MAX_HEAD);
     let mut line = || -> io::Result<String> {
@@ -315,7 +334,7 @@ fn respond(stream: &TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Resul
         l.strip_suffix('\n').map(|l| l.trim_end().to_string()).ok_or(io::ErrorKind::InvalidData.into())
     };
     let request = line()?;
-    let (mut length, mut auth, mut origin, mut encoded) = (Some(0), String::new(), false, false);
+    let (mut length, mut auth, mut host, mut origin, mut encoded) = (Some(0), String::new(), String::new(), false, false);
     loop {
         let l = line()?;
         if l.is_empty() {
@@ -326,10 +345,16 @@ fn respond(stream: &TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Resul
         match k.to_ascii_lowercase().as_str() {
             "content-length" => length = v.parse::<usize>().ok().filter(|n| *n <= MAX_BODY),
             "authorization" => auth = v.to_string(),
+            "host" => host = v.to_string(),
             "origin" => origin = true,
             "transfer-encoding" => encoded = true,
             _ => {}
         }
+    }
+    let given = auth.split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map_or("", |(_, t)| t.trim());
+    let token = access.scopes(given);
+    if !local && token.is_none() {
+        return fail("401 Unauthorized", "From outside the local network a token is needed; create one in mormiAmp's Preferences");
     }
     let Some(length) = length else { return fail("413 Content Too Large", "The request is too large") };
     let mut body = vec![0; length];
@@ -341,10 +366,12 @@ fn respond(stream: &TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Resul
     if origin {
         return fail("403 Forbidden", "Requests from web pages are not allowed");
     }
-    let given = auth.split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map_or("", |(_, t)| t.trim());
-    if !same(given, token) {
-        return fail("401 Unauthorized", "The token is missing or wrong");
-    }
+    // also what comes through a tunnel or proxy on this computer, under a public name
+    let scopes = match token {
+        _ if local && is_local_host(&host) => tokens::ALL,
+        Some(scopes) => scopes,
+        None => return fail("403 Forbidden", "Without a valid token, use this computer's IP address or its plain name"),
+    };
     if path.split('?').next() != Some("/mcp") {
         return fail("404 Not Found", "The MCP endpoint is /mcp");
     }
@@ -357,7 +384,7 @@ fn respond(stream: &TcpStream, token: &str, call: &dyn Fn(&str, &Value) -> Resul
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return Ok(("400 Bad Request", Some(error(&Value::Null, -32700, "Not JSON"))));
     };
-    Ok(match answer(&msg, &mut |name, args| call(name, args)) {
+    Ok(match answer(&msg, scopes, &mut |name, args| call(name, args)) {
         Some(v) => ("200 OK", Some(v)),
         None => ("202 Accepted", None),
     })
@@ -374,7 +401,7 @@ pub fn stdio() {
             continue;
         }
         let result = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => answer(&msg, &mut call_app),
+            Ok(msg) => answer(&msg, tokens::ALL, &mut call_app),
             Err(_) => Some(error(&Value::Null, -32700, "Not JSON")),
         };
         if let Some(r) = result {
@@ -390,12 +417,11 @@ fn post(port: u16, body: &str) -> Option<Result<Value, String>> {
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(120)).build();
     let res = agent
         .post(&format!("http://127.0.0.1:{port}/mcp"))
-        .set("Authorization", &format!("Bearer {}", read_token().unwrap_or_default()))
         .set("Content-Type", "application/json")
         .send_string(body);
     Some(match res {
         Ok(r) => r.into_string().map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())),
-        Err(ureq::Error::Status(401, _)) => Err(format!("Whatever answers on port {port} does not know this user's mormiAmp token")),
+        Err(ureq::Error::Status(401, _)) => Err("An older mormiAmp is running; quit it and try again".into()),
         Err(ureq::Error::Status(c, _)) => Err(format!("mormiAmp answered HTTP {c}")),
         Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => return None,
         Err(e) => Err(e.to_string()),
@@ -458,12 +484,18 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+    const LOCAL: Access = Access { tokens: Vec::new(), is_local };
+
+    fn token(secret: &str, scopes: u8, until: Option<u64>) -> Token {
+        Token { secret: secret.into(), scopes, until }
+    }
+
     fn echo(name: &str, args: &Value) -> Result<Value, String> {
         if name == "stop" { Err("no".into()) } else { Ok(json!({"name": name, "args": args})) }
     }
 
     fn ask(msg: Value) -> Option<Value> {
-        answer(&msg, &mut echo)
+        answer(&msg, tokens::ALL, &mut echo)
     }
 
     fn call(name: &str, args: Value) -> Value {
@@ -527,22 +559,88 @@ mod tests {
     }
 
     #[test]
+    fn outside_the_local_network() {
+        let ask = |tokens: Vec<Token>, auth: &str| {
+            let server = Server::serve(0, Access { tokens, is_local: |_| false }, echo).unwrap();
+            http(server.port, &format!("POST /mcp HTTP/1.1\r\nHost: amp.example\r\n{auth}Content-Length: 24\r\n\r\n{{\"id\":1,\"method\":\"ping\"}}"))
+        };
+        let two = || vec![token(&"f".repeat(32), 0, Some(1)), token(TOKEN, 0, Some(u64::MAX))];
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        // no valid tokens: not even an answer
+        assert_eq!(ask(vec![token(TOKEN, tokens::ALL, Some(1))], &auth), "");
+        assert_eq!(ask(vec![], ""), "");
+        assert_eq!(ask(vec![], &auth), "");
+        assert_eq!(ask(vec![], "Authorization: Bearer \r\n"), "");
+        assert!(ask(two(), "").starts_with("HTTP/1.1 401"));
+        assert!(ask(two(), "Authorization: Bearer x\r\n").starts_with("HTTP/1.1 401"));
+        assert!(ask(two(), &format!("Authorization: Bearer {}\r\n", "f".repeat(32))).starts_with("HTTP/1.1 401"), "expired");
+        assert!(ask(two(), &auth).starts_with("HTTP/1.1 200"), "{}", ask(two(), &auth));
+        assert!(ask(two(), &format!("{auth}Origin: http://evil.example\r\n")).starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn tokens_do_what_they_may() {
+        let ask = |scopes: u8, msg: Value| answer(&msg, scopes, &mut echo).unwrap();
+        let listed = |scopes| ask(scopes, json!({"id": 1, "method": "tools/list"}))["result"]["tools"].as_array().unwrap().len();
+        assert_eq!(listed(tokens::ALL), control::tools().len());
+        assert!(listed(0) < listed(tokens::PLAYBACK));
+        let allowed = |scopes, tool: &str, args: Value| {
+            ask(scopes, json!({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}))["result"].get("isError").is_none()
+        };
+        assert!(allowed(0, "get_status", json!({})));
+        assert!(!allowed(0, "play", json!({})));
+        assert!(allowed(tokens::PLAYBACK, "play", json!({})));
+        assert!(!allowed(tokens::PLAYBACK, "clear_playlist", json!({})));
+        assert!(!allowed(tokens::ALL & !tokens::TAGS, "edit_track_tags", json!({})));
+        assert!(allowed(0, "check_for_updates", json!({})));
+        assert!(!allowed(0, "check_for_updates", json!({"offer_install": true})));
+        assert!(allowed(tokens::APP, "check_for_updates", json!({"offer_install": true})));
+    }
+
+    #[test]
+    fn without_a_token() {
+        let server = Server::serve(0, Access { tokens: vec![token(TOKEN, tokens::ALL, None)], is_local }, echo).unwrap();
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let status = |headers: &str| {
+            let out = http(server.port, &format!("POST /mcp HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{ping}", ping.len()));
+            out.split(' ').nth(1).unwrap_or("").to_string()
+        };
+        for (headers, expected) in [
+            ("Host: 192.168.1.2:47800\r\n", "200"),
+            ("Host: localhost:47800\r\n", "200"),
+            ("Host: my-pc\r\n", "200"),
+            ("Host: Mac-mini.local:47800\r\n", "200"),
+            ("Host: 192.168.1.2\r\nAuthorization: Bearer old\r\n", "200"),
+            ("Host: 192.168.1.2\r\nOrigin: http://192.168.1.2\r\n", "403"),
+            ("Host: 192.168.1.2\r\nOrigin: null\r\n", "403"),
+            // a domain pointed at this computer
+            ("Host: evil.example:47800\r\n", "403"),
+            ("Host: 192.168.1.2.evil.example\r\n", "403"),
+            ("Host: evil.example.local\r\n", "403"),
+            ("Host: 8.8.8.8\r\n", "403"),
+            ("Host: \r\n", "403"),
+            ("", "403"),
+        ] {
+            assert_eq!(status(headers), expected, "{headers:?}");
+        }
+        // the token opens it under any name
+        assert_eq!(status(&format!("Host: amp.example\r\nAuthorization: Bearer {TOKEN}\r\n")), "200");
+    }
+
+    #[test]
     fn http_requests() {
-        let server = Server::serve(0, TOKEN.into(), echo).unwrap();
+        let server = Server::serve(0, LOCAL, echo).unwrap();
         let port = server.port;
         let req = |method: &str, path: &str, headers: &str, body: &str| {
-            http(port, &format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()))
+            http(port, &format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()))
         };
-        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        assert!(req("POST", "/mcp", &auth, ping).starts_with("HTTP/1.1 200"));
-        assert!(req("POST", "/mcp", &auth, r#"{"method":"notifications/initialized"}"#).starts_with("HTTP/1.1 202"));
-        assert!(req("POST", "/mcp", "", ping).starts_with("HTTP/1.1 401"));
-        assert!(req("POST", "/mcp", "Authorization: Bearer x\r\n", ping).starts_with("HTTP/1.1 401"));
-        assert!(req("POST", "/mcp", &format!("{auth}Origin: http://evil.example\r\n"), ping).starts_with("HTTP/1.1 403"));
-        assert!(req("GET", "/mcp", &auth, "").starts_with("HTTP/1.1 405"));
-        assert!(req("POST", "/", &auth, ping).starts_with("HTTP/1.1 404"));
-        assert!(req("POST", "/mcp", &auth, "{").starts_with("HTTP/1.1 400"));
+        assert!(req("POST", "/mcp", "", ping).starts_with("HTTP/1.1 200"));
+        assert!(req("POST", "/mcp", "", r#"{"method":"notifications/initialized"}"#).starts_with("HTTP/1.1 202"));
+        assert!(req("POST", "/mcp", &format!("Origin: http://evil.example\r\n"), ping).starts_with("HTTP/1.1 403"));
+        assert!(req("GET", "/mcp", "", "").starts_with("HTTP/1.1 405"));
+        assert!(req("POST", "/", "", ping).starts_with("HTTP/1.1 404"));
+        assert!(req("POST", "/mcp", "", "{").starts_with("HTTP/1.1 400"));
         assert!(http(port, "POST /mcp HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n").starts_with("HTTP/1.1 413"));
         // endless header lines are cut off
         assert_eq!(http(port, &"x".repeat(MAX_HEAD as usize + 1)), "");
