@@ -279,17 +279,40 @@ pub fn install(pkg: &Path) -> Result<(), String> {
         let new = stage.join("mormiamp.exe");
         std::io::copy(&mut f, &mut fs::File::create(&new).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let cmd = stage.join("update.cmd");
-        fs::write(
-            &cmd,
-            format!(
-                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n\
-                 move /y \"{cur}\" \"{cur}.old\" >nul\r\ncopy /y \"{new}\" \"{cur}\" >nul\r\ndel \"{cur}.old\" >nul 2>nul\r\nstart \"\" \"{cur}\"\r\n",
-                new = new.display()
-            ),
-        )
-        .map_err(|e| e.to_string())?;
+        fs::write(&cmd, windows_script(pid, &cur, &new.display().to_string())).map_err(|e| e.to_string())?;
         spawn_detached(Command::new("cmd.exe").arg("/c").arg(&cmd))
     }
+}
+
+/// Batch file that waits for `pid`, puts `new` in place of `cur` and starts the app again.
+/// The old exe is deleted only after the copy worked; otherwise it is moved back.
+/// Waits with `ping`, because `timeout` refuses to run without a console input.
+fn windows_script(pid: u32, cur: &str, new: &str) -> String {
+    format!(
+        r#"@echo off
+set tries=0
+:wait
+tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul || goto swap
+ping -n 2 127.0.0.1 >nul
+goto wait
+:swap
+move /y "{cur}" "{cur}.old" >nul 2>nul && goto copy
+set /a tries+=1
+if %tries% geq 10 goto start
+ping -n 2 127.0.0.1 >nul
+goto swap
+:copy
+copy /y "{new}" "{cur}" >nul 2>nul || goto rollback
+del "{cur}.old" >nul 2>nul
+goto start
+:rollback
+del "{cur}" >nul 2>nul
+move /y "{cur}.old" "{cur}" >nul 2>nul
+:start
+start "" "{cur}"
+"#
+    )
+    .replace('\n', "\r\n")
 }
 
 fn run_helper(script: &str) -> Result<(), String> {
@@ -330,6 +353,18 @@ mod tests {
         assert!(!newer("0.5.0", "0.5.0"));
         assert!(!newer("dev", "0.5.0"));
         assert!(newer("0.10.0", "0.9.0"));
+    }
+    #[test]
+    fn windows_script_rolls_back() {
+        let s = windows_script(42, r"C:\a b\app.exe", r"C:\a b\stage\app.exe");
+        assert!(!s.replace("\r\n", "").contains('\n'));
+        let at = |l: &str| s.lines().position(|x| x == l).unwrap_or_else(|| panic!("missing line: {l}"));
+        let copy = at(r#"copy /y "C:\a b\stage\app.exe" "C:\a b\app.exe" >nul 2>nul || goto rollback"#);
+        let del_old = at(r#"del "C:\a b\app.exe.old" >nul 2>nul"#);
+        let rollback = at(":rollback");
+        let restore = at(r#"move /y "C:\a b\app.exe.old" "C:\a b\app.exe" >nul 2>nul"#);
+        assert!(copy < del_old && del_old < rollback && rollback < restore && restore < at(":start"));
+        assert_eq!(s.lines().nth(rollback - 1), Some("goto start"));
     }
     #[test]
     fn hosts() {
