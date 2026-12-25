@@ -8,11 +8,13 @@
 
 mod audio;
 mod config;
+mod control;
 mod dialogs;
 mod disk;
 mod draw;
 mod font;
 mod geom;
+mod mcp;
 mod meta;
 mod platform;
 mod player;
@@ -39,7 +41,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{Window, WindowId, WindowLevel},
 };
@@ -134,10 +136,18 @@ struct App {
     track_numbers: bool,
     /// playlist resize in progress: window index and the offset from the cursor to the bottom-right corner
     resize: Option<(usize, (f64, f64))>,
+    /// the MCP server: whether it is wanted, its port, and the running server or why there is none
+    mcp_on: bool,
+    mcp_port: u16,
+    mcp: Result<mcp::Server, String>,
+    /// how MCP requests reach the app, and the ones waiting
+    remote: mcp::Remote,
+    jobs: std::sync::mpsc::Receiver<mcp::Job>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(proxy: EventLoopProxy<()>) -> Self {
+        let (remote, jobs) = mcp::Remote::new(proxy);
         let settings = config::load_settings();
         let skin_path = settings.skin.clone();
         let skin = match skin_path.as_deref().and_then(Self::skin_bytes) {
@@ -209,7 +219,13 @@ impl App {
             scroll_title: settings.scroll_title,
             track_numbers: settings.track_numbers,
             resize: None,
+            mcp_on: settings.mcp,
+            mcp_port: settings.mcp_port,
+            mcp: Err(String::new()),
+            remote,
+            jobs,
         };
+        app.start_mcp();
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         if !args.is_empty() {
             // files given on the command line start playing
@@ -250,6 +266,8 @@ impl App {
             scroll_title: self.scroll_title,
             track_numbers: self.track_numbers,
             pl_font: ui::pl_font(),
+            mcp: self.mcp_on,
+            mcp_port: self.mcp_port,
             current: self.player.pl.current,
         }
     }
@@ -725,6 +743,10 @@ impl App {
                 ui::set_pl_font(ui::pl_font() + if cmd == Cmd::FontLarger { 1 } else { -1 });
                 self.player.pl.clamp_scroll(rows());
             }
+            Cmd::McpServer => {
+                self.mcp_on = !self.mcp_on;
+                self.start_mcp();
+            }
             Cmd::CheckUpdates => {
                 if self.update_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -1054,6 +1076,8 @@ impl App {
             skin: self.skin_path.clone(),
             version: updater::VERSION,
             checking: self.update_rx.is_some(),
+            mcp: self.mcp_on,
+            mcp_state: self.mcp.as_ref().map_or_else(|e| e.clone(), |s| s.url()),
         }
     }
 
@@ -1180,6 +1204,14 @@ impl App {
         }
     }
 
+    fn tags_saved(&mut self, path: &std::path::Path, fresh: meta::Meta) {
+        self.player.pl.set_meta(path, &fresh);
+        if self.player.pl.current.and_then(|c| self.player.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
+            self.player.info = Some(fresh);
+        }
+        self.redraw_all();
+    }
+
     fn save_info(&mut self) {
         let Some(info) = &mut self.info else { return };
         let m = info.collect();
@@ -1188,12 +1220,8 @@ impl App {
         match saved.unwrap_or_else(|| Err("the disk does not answer".into())) {
             Ok(fresh) => {
                 let path = info.path.clone();
-                self.player.pl.set_meta(&path, &fresh);
-                if self.player.pl.current.and_then(|c| self.player.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
-                    self.player.info = Some(fresh);
-                }
+                self.tags_saved(&path, fresh);
                 self.close_info();
-                self.redraw_all();
             }
             Err(e) => info.message = Some(format!("Could not save: {e}")),
         }
@@ -1497,6 +1525,9 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.wins.is_empty() {
             return;
+        }
+        while let Ok(job) = self.jobs.try_recv() {
+            job(self, event_loop);
         }
         self.poll_updates(event_loop);
         self.poll_menus(event_loop);
@@ -2009,10 +2040,13 @@ fn present(window: &Window, surface: &mut Surf, draw: impl FnOnce(&mut Canvas)) 
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
+        return mcp::stdio();
+    }
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     platform::install_open_handler();
-    let mut app = App::new();
+    let mut app = App::new(event_loop.create_proxy());
     event_loop.run_app(&mut app).expect("run");
     app.persist();
 }

@@ -466,7 +466,7 @@ impl Player {
     pub fn seek_secs(&mut self, secs: f64) {
         if let Some(d) = self.duration() {
             if self.status != Status::Stopped {
-                self.engine.seek(secs.clamp(0.0, d - 0.5));
+                self.engine.seek(secs.clamp(0.0, (d - 0.5).max(0.0)));
             }
         }
     }
@@ -521,12 +521,16 @@ impl Player {
         changed
     }
 
+    /// What is wrong or being waited for, while it is shown instead of the title
+    pub fn message(&self) -> Option<&str> {
+        let (m, since) = self.problem.as_ref()?;
+        (self.status == Status::Stopped || self.recovery.is_some() || since.elapsed() < NOTICE).then_some(m)
+    }
+
     /// The title shown in the marquee
     pub fn display_title(&self) -> String {
-        if let Some((m, since)) = &self.problem {
-            if self.status == Status::Stopped || self.recovery.is_some() || since.elapsed() < NOTICE {
-                return m.clone();
-            }
+        if let Some(m) = self.message() {
+            return m.to_string();
         }
         match self.pl.current.and_then(|c| self.pl.entries.get(c).map(|e| (c, e))) {
             Some((i, e)) if self.status != Status::Stopped => {

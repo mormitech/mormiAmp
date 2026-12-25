@@ -64,6 +64,9 @@ pub struct Settings {
     pub track_numbers: bool,
     /// playlist font size in pixels
     pub pl_font: i32,
+    /// MCP server for the local network, and its port
+    pub mcp: bool,
+    pub mcp_port: u16,
 }
 
 /// Snap distance (webamp uses 15) and playlist font size: limits and steps in Preferences
@@ -93,6 +96,8 @@ impl Default for Settings {
             scroll_title: true,
             track_numbers: true,
             pl_font: 8,
+            mcp: true,
+            mcp_port: 47800,
         }
     }
 }
@@ -137,6 +142,8 @@ fn parse_settings(text: &str) -> Settings {
             "scroll_title" => s.scroll_title = v == "1",
             "track_numbers" => s.track_numbers = v == "1",
             "pl_font" => s.pl_font = v.parse().unwrap_or(s.pl_font).clamp(FONT_MIN, FONT_MAX),
+            "mcp" => s.mcp = v == "1",
+            "mcp_port" => s.mcp_port = v.parse().ok().filter(|p| *p > 0).unwrap_or(s.mcp_port),
             _ => {}
         }
     }
@@ -155,7 +162,7 @@ pub fn save_settings(s: &Settings) {
 fn format_settings(s: &Settings) -> String {
     let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
     format!(
-        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\n",
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\nmcp {}\nmcp_port {}\n",
         s.volume,
         s.balance,
         s.eq_on as i32,
@@ -175,6 +182,8 @@ fn format_settings(s: &Settings) -> String {
         s.scroll_title as i32,
         s.track_numbers as i32,
         s.pl_font,
+        s.mcp as i32,
+        s.mcp_port,
     )
 }
 
@@ -219,7 +228,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, ..Settings::default() };
+        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, mcp: false, mcp_port: 5000, ..Settings::default() };
         let back = parse_settings(&format_settings(&s));
         assert_eq!(format!("{s:?}"), format!("{back:?}"));
     }
@@ -227,7 +236,7 @@ mod tests {
     #[test]
     fn old_and_bad_settings_get_sane_values() {
         let s = parse_settings("volume 0.5\n");
-        assert!(s.scroll_title && s.track_numbers);
+        assert!(s.scroll_title && s.track_numbers && s.mcp);
         assert_eq!((s.snap, s.pl_font), (15, 8));
         let s = parse_settings("snap 9999\npl_font 0\n");
         assert_eq!((s.snap, s.pl_font), (SNAP_MAX, FONT_MIN));

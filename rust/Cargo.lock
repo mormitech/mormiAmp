@@ -1515,6 +1515,7 @@ version = "0.9.0"
 dependencies = [
  "cpal",
  "fontdue",
+ "getrandom 0.2.17",
  "image",
  "libc",
  "lofty",

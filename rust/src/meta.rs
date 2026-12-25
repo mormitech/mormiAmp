@@ -2,6 +2,7 @@
 //! in playlist entries.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::mpsc::{channel, Receiver, TryRecvError},
     thread,
@@ -78,6 +79,23 @@ pub fn read(path: &Path) -> Meta {
         m.track = t.track().map(|y| y.to_string()).unwrap_or_default();
     }
     m
+}
+
+/// Every text field of the file's tags by name, and whether there is a cover picture
+pub fn all_tags(path: &Path) -> Result<(BTreeMap<String, String>, bool), String> {
+    let file = read_from_path(spelled(path)).map_err(|e| e.to_string())?;
+    let mut out = BTreeMap::new();
+    let mut cover = false;
+    for tag in file.tags() {
+        cover |= !tag.pictures().is_empty();
+        for item in tag.items() {
+            if let Some(v) = item.value().text() {
+                // lyrics can be long, embedded junk longer
+                out.entry(format!("{:?}", item.key())).or_insert_with(|| v.chars().take(10_000).collect());
+            }
+        }
+    }
+    Ok((out, cover))
 }
 
 /// Writes the editable tag fields back to the file.
