@@ -52,6 +52,7 @@ pub enum Cmd {
     TrackNumbers,
     FontSmaller,
     FontLarger,
+    McpServer,
 }
 
 #[derive(Clone)]

@@ -135,11 +135,16 @@ fn latest() -> Result<Option<Release>, String> {
     }))
 }
 
+/// The newest release if it is newer than this app. Blocks.
+pub fn find_update() -> Result<Option<Release>, String> {
+    Ok(latest()?.filter(|r| newer(&r.version, VERSION)))
+}
+
 pub fn check(tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let msg = match latest() {
-            Ok(Some(r)) if newer(&r.version, VERSION) => Msg::Available(r),
-            Ok(_) => Msg::UpToDate,
+        let msg = match find_update() {
+            Ok(Some(r)) => Msg::Available(r),
+            Ok(None) => Msg::UpToDate,
             Err(e) => Msg::Failed(e),
         };
         let _ = tx.send(msg);
@@ -293,7 +298,7 @@ fn run_helper(script: &str) -> Result<(), String> {
     spawn_detached(Command::new("/bin/sh").arg(&path))
 }
 
-fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
+pub fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
     use std::process::Stdio;
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]

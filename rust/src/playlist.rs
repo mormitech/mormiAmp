@@ -149,6 +149,19 @@ impl Playlist {
         self.selected.clear();
     }
 
+    /// Moves an entry to another place in the list
+    pub fn move_entry(&mut self, from: usize, to: usize) {
+        let e = self.entries.remove(from);
+        self.entries.insert(to, e);
+        self.current = self.current.map(|c| match c {
+            c if c == from => to,
+            c if from < c && c <= to => c - 1,
+            c if to <= c && c < from => c + 1,
+            c => c,
+        });
+        self.selected.clear();
+    }
+
     pub fn clamp_scroll(&mut self, visible: usize) {
         let visible = visible.min(self.entries.len().max(1));
         let max = self.entries.len().saturating_sub(if visible == usize::MAX { 1 } else { visible });
@@ -209,7 +222,7 @@ pub fn save_m3u(p: &Path, entries: &[Entry]) -> std::io::Result<()> {
     fs::write(p, m3u(entries))
 }
 
-fn m3u(entries: &[Entry]) -> String {
+pub fn m3u(entries: &[Entry]) -> String {
     let mut s = String::from("#EXTM3U\n");
     for e in entries {
         s.push_str(&format!("#EXTINF:{},{}\n{}\n", e.secs().map(|v| v as i64).unwrap_or(-1), e.title(), e.path.display()));
@@ -240,6 +253,22 @@ pub fn load_shares(p: &Path) -> Vec<Share> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_song_stays_current_when_entries_move() {
+        for from in 0..5 {
+            for to in 0..5 {
+                for cur in 0..5 {
+                    let mut pl = Playlist::default();
+                    pl.add((0..5).map(|i| PathBuf::from(i.to_string())).collect());
+                    pl.current = Some(cur);
+                    pl.move_entry(from, to);
+                    assert_eq!(pl.entries[to].path, PathBuf::from(from.to_string()));
+                    assert_eq!(pl.entries[pl.current.unwrap()].path, PathBuf::from(cur.to_string()), "{from} -> {to}");
+                }
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

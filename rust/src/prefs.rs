@@ -43,6 +43,9 @@ pub struct Values {
     pub skin: Option<String>,
     pub version: &'static str,
     pub checking: bool,
+    pub mcp: bool,
+    /// its address, or why it is not running
+    pub mcp_state: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -115,6 +118,9 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
             add("Always on top", Control::Check(v.on_top, Cmd::AlwaysOnTop));
             let snap = if v.snap == 0 { "Off".to_string() } else { format!("{} px", v.snap) };
             add("Snap distance", Control::Stepper(snap, Cmd::SnapLess, Cmd::SnapMore));
+            add("Remote control", Control::Heading);
+            add("MCP server on the local network", Control::Check(v.mcp, Cmd::McpServer));
+            add(&v.mcp_state, Control::Text);
             add("Updates", Control::Heading);
             add(&format!("mormiAmp {}", v.version), Control::Text);
             add(if v.checking { "Checking..." } else { "Check for updates..." }, Control::Button(Cmd::CheckUpdates));
@@ -345,6 +351,8 @@ mod tests {
             skin: Some("/tmp/My Skin.wsz".into()),
             version: "1.2.3",
             checking: false,
+            mcp: true,
+            mcp_state: "http://192.168.1.2:47800/mcp".into(),
         }
     }
 

@@ -32,6 +32,29 @@ Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/web
 
 Right-click any window for the menu; it is grouped like Winamp's, with Options, Playback, Visualization and Skins submenus. **Preferences** also has the settings that are rarely changed: snap distance, title scrolling, track numbers and the playlist font size. `Cmd` works like `Ctrl` on macOS.
 
+## Control it from an AI assistant (MCP)
+
+mormiAmp is an [MCP](https://modelcontextprotocol.io) server while it runs. Assistants such as Claude can:
+
+- **play**: play, pause, stop, next, previous, seek, volume, balance, shuffle, repeat, equalizer and presets
+- **manage the playlist**: list and search tracks, open files, folders and M3U lists, remove, move, sort, clear, save
+- **read tags**: ID3/Vorbis/MP4 tags and audio properties of the current or any other track, and edit them
+- **the rest**: status, version, update check, windows, visualization, skins, quit
+
+On the same computer, let the client start `mormiamp mcp`; it needs no other setup and starts the player when it is not running:
+
+```bash
+claude mcp add mormiamp -- /Applications/mormiAmp.app/Contents/MacOS/mormiamp mcp
+```
+
+From another computer on the local network, use the address shown in **Preferences → General** and the token in `mcp-token.txt` in the settings folder (see below):
+
+```bash
+claude mcp add --transport http mormiamp http://192.168.1.2:47800/mcp --header "Authorization: Bearer <token>"
+```
+
+The server only talks to the local network: connections from other than private (or link-local) IPv4 addresses are dropped, and so are requests from web pages. Every request needs the token; delete the file and restart mormiAmp to get a new one. The connection is not encrypted, so use it on networks you trust. The server can be turned off in Preferences; `mcp_port` in `settings.txt` changes the port (edit it while mormiAmp is closed). An update is never installed without a click in the player.
+
 ## Build
 
 ```bash
