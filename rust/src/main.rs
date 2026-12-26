@@ -1726,7 +1726,11 @@ impl ApplicationHandler for App {
                         self.player.pl.scroll = s.clamp(0, max) as usize;
                         self.wins[index].window.request_redraw();
                     }
-                    _ => self.set_volume(self.st.volume + steps as f32 / 100.0),
+                    _ => {
+                        // fingers (or wheel) up is always louder, whatever the scroll direction setting
+                        let steps = if platform::scroll_inverted() { -steps } else { steps };
+                        self.set_volume(self.st.volume + steps as f32 / 100.0)
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {

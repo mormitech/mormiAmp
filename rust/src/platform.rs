@@ -107,6 +107,24 @@ pub fn raise(window: &Window) {
     }
 }
 
+/// Whether the wheel event being handled was flipped by macOS "natural scrolling". That suits moving
+/// content, but not a level like the volume, where fingers up should mean more. Always false elsewhere.
+pub fn scroll_inverted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSApplication, NSEventType};
+        use objc2_foundation::MainThreadMarker;
+
+        // winit does not pass the flag on, but it calls us while AppKit is still delivering the event
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else { return false };
+        // SAFETY: plain getters; the flag is only read from a scroll event, where it is valid.
+        unsafe { event.r#type() == NSEventType::ScrollWheel && event.isDirectionInvertedFromDevice() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// Files the system asked us to open ("Open with", double-click in the Finder), waiting for the UI to pick them up.
 static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
