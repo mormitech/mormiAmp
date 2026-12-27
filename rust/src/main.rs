@@ -16,6 +16,8 @@ mod font;
 mod geom;
 mod mcp;
 mod media;
+#[cfg(target_os = "macos")]
+mod menubar;
 mod meta;
 mod platform;
 mod player;
@@ -119,7 +121,10 @@ struct App {
     info: Option<Info>,
     /// open playlist menu, highlighted item, and whether the mouse has moved since it opened
     menu: Option<(Menu, Option<usize>, bool)>,
-    marquee_step: usize,
+    /// how far the title has moved to the left, in skin pixels
+    marquee_px: i32,
+    /// the title is being dragged: where the mouse was and `marquee_px` then
+    title_drag: Option<(f64, i32)>,
     marquee_title: String,
     next_marquee: Instant,
     next_tick: Instant,
@@ -129,6 +134,10 @@ struct App {
     dropped: Vec<(Kind, PathBuf)>,
     dirty: bool,
     last_save: Instant,
+    /// what the settings, layout and playlist files had when they were last read or written here
+    known_settings: Settings,
+    known_layout: String,
+    known_list: String,
     info_cursor: (f64, f64),
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
     update_pending: Option<updater::Release>,
@@ -155,6 +164,8 @@ struct App {
     jobs: std::sync::mpsc::Receiver<mcp::Job>,
     /// the system's media controls, once there is a window
     media: Option<media::Media>,
+    #[cfg(target_os = "macos")]
+    menubar: Option<menubar::MenuBar>,
     proxy: EventLoopProxy<()>,
 }
 
@@ -173,12 +184,15 @@ impl App {
         let mut player = Player::new();
         player.shuffle = settings.shuffle;
         player.repeat = settings.repeat;
+        player.vis.opt = settings.vis_options;
         player.vis.mode = match settings.vis {
             1 => vis::Mode::Scope,
             2 => vis::Mode::Off,
             _ => vis::Mode::Bars,
         };
+        let mut known_list = String::new();
         if let Some(list) = config::playlist_path() {
+            known_list = std::fs::read_to_string(&list).unwrap_or_default();
             let files = playlist::load_m3u(&list);
             // not checked: a disk that is not connected now must not empty the saved list
             player.add_known(files);
@@ -188,6 +202,7 @@ impl App {
             player.pl.current = Some(c);
             player.pl.reveal(c, rows());
         }
+        let known_settings = settings.clone();
         let st = State {
             eq_on: settings.eq_on,
             eq_auto: settings.eq_auto,
@@ -215,7 +230,8 @@ impl App {
             prefs: None,
             info: None,
             menu: None,
-            marquee_step: 0,
+            marquee_px: 0,
+            title_drag: None,
             marquee_title: String::new(),
             next_marquee: Instant::now(),
             next_tick: Instant::now(),
@@ -224,6 +240,9 @@ impl App {
             dropped: Vec::new(),
             dirty: false,
             last_save: Instant::now(),
+            known_settings,
+            known_layout: config::layout_text(),
+            known_list,
             info_cursor: (0.0, 0.0),
             update_rx: None,
             update_pending: None,
@@ -242,6 +261,8 @@ impl App {
             remote,
             jobs,
             media: None,
+            #[cfg(target_os = "macos")]
+            menubar: None,
             proxy,
         };
         app.start_mcp();
@@ -277,6 +298,7 @@ impl App {
                 vis::Mode::Scope => 1,
                 vis::Mode::Off => 2,
             },
+            vis_options: self.player.vis.opt,
             skin: self.skin_path.clone(),
             on_top: self.on_top,
             shaded: ui::main_shaded(),
@@ -293,9 +315,17 @@ impl App {
 
     /// Writes settings and the playlist to disk
     fn persist(&mut self) {
-        config::save_settings(&self.settings());
+        let now = self.settings();
+        config::save_settings(&now, &self.known_settings);
+        self.known_settings = now;
         if let Some(p) = config::playlist_path() {
-            let _ = playlist::save_session(&p, &self.player.pl.entries, &self.player.shares);
+            let list = playlist::session(&self.player.pl.entries, &self.player.shares);
+            // when only titles were read, a playlist another mormiAmp has saved meanwhile stays
+            let songs = |s: &str| s.lines().filter(|l| !l.starts_with('#')).map(String::from).collect::<Vec<_>>();
+            let ours = songs(&list) != songs(&self.known_list) || std::fs::read_to_string(&p).map_or(true, |f| f == self.known_list);
+            if ours && list != self.known_list && std::fs::write(&p, &list).is_ok() {
+                self.known_list = list;
+            }
         }
         if !self.wins.is_empty() {
             self.save_layout();
@@ -351,14 +381,17 @@ impl App {
         });
     }
 
+    /// Whether the title does not fit its place
+    fn title_is_long(&self) -> bool {
+        self.marquee_title.chars().count() >= if ui::main_shaded() { 8 } else { MARQUEE_MAX_LENGTH }
+    }
+
     fn marquee_offset(&self) -> i32 {
-        let t = &self.marquee_title;
-        let max = if ui::main_shaded() { 8 } else { MARQUEE_MAX_LENGTH };
-        if !self.scroll_title || t.chars().count() < max {
+        if !self.title_is_long() {
             return 0;
         }
-        let cycle = (t.chars().count() + MARQUEE_SEPARATOR.len()) * 5;
-        ((self.marquee_step * 5) % cycle) as i32
+        let cycle = (self.marquee_title.chars().count() + MARQUEE_SEPARATOR.len()) * 5;
+        self.marquee_px.rem_euclid(cycle as i32)
     }
 
     fn redraw(&mut self, index: usize) {
@@ -477,7 +510,11 @@ impl App {
 
     // --- layout persistence ---
 
-    fn save_layout(&self) {
+    fn save_layout(&mut self) {
+        if self.wins[0].window.is_minimized().unwrap_or(false) {
+            // Windows parks minimised windows far off the screen
+            return;
+        }
         let Some(m) = self.wins[0].window.outer_position().ok() else { return };
         let s = self.wins[0].window.scale_factor();
         let sub = |i: usize| {
@@ -488,12 +525,13 @@ impl App {
                 visible: self.wins[i].visible,
             }
         };
-        config::save(&Saved {
+        let layout = Saved {
             main: ((m.x as f64 / s).round() as i32, (m.y as f64 / s).round() as i32),
             doubled: self.st.doubled,
             eq: sub(1),
             pl: sub(2),
-        });
+        };
+        config::save(&layout, &mut self.known_layout);
     }
 
     // --- actions ---
@@ -620,6 +658,7 @@ impl App {
             w.touch = Touch::default();
         }
         self.drag = None;
+        self.title_drag = None;
     }
 
     fn skin_bytes(id: &str) -> Option<Vec<u8>> {
@@ -723,6 +762,15 @@ impl App {
             Cmd::VisBars => self.set_vis(vis::Mode::Bars),
             Cmd::VisScope => self.set_vis(vis::Mode::Scope),
             Cmd::VisOff => self.set_vis(vis::Mode::Off),
+            Cmd::VisStyle(s) => self.player.vis.opt.style = s,
+            Cmd::VisPeaks => self.player.vis.opt.peaks = !self.player.vis.opt.peaks,
+            Cmd::VisThin(thin) => self.player.vis.opt.thin = thin,
+            Cmd::VisScopeStyle(s) => self.player.vis.opt.scope = s,
+            Cmd::VisRate(i) => self.player.vis.opt.rate = i,
+            Cmd::VisFalloff(i) => self.player.vis.opt.falloff = i,
+            Cmd::VisPeakFalloff(i) => self.player.vis.opt.peak_falloff = i,
+            Cmd::EqOn => self.activate(el, 1, Btn::EqOn),
+            Cmd::EqAuto => self.activate(el, 1, Btn::EqAuto),
             Cmd::Prev => self.player.prev(),
             Cmd::Play => self.player.play(),
             Cmd::Pause => self.player.pause(),
@@ -751,15 +799,20 @@ impl App {
                 self.mark_dirty();
             }
             Cmd::Preferences => self.open_prefs(el),
-            Cmd::SnapLess => self.snap = (self.snap - config::SNAP_STEP).max(0),
-            Cmd::SnapMore => self.snap = (self.snap + config::SNAP_STEP).min(config::SNAP_MAX),
+            Cmd::PrefsPage(page) => {
+                self.open_prefs(el);
+                if let Some(p) = &mut self.prefs {
+                    (p.page, p.focus) = (page, None);
+                }
+            }
+            Cmd::Snap(px) => self.snap = px.clamp(0, config::SNAP_MAX),
             Cmd::ScrollTitle => {
                 self.scroll_title = !self.scroll_title;
-                self.marquee_step = 0;
+                self.marquee_px = 0;
             }
             Cmd::TrackNumbers => self.track_numbers = !self.track_numbers,
-            Cmd::FontSmaller | Cmd::FontLarger => {
-                ui::set_pl_font(ui::pl_font() + if cmd == Cmd::FontLarger { 1 } else { -1 });
+            Cmd::FontSize(px) => {
+                ui::set_pl_font(px);
                 self.player.pl.clamp_scroll(rows());
             }
             Cmd::McpServer => {
@@ -1046,10 +1099,137 @@ impl App {
         }
     }
 
+    /// Winamp's visualization menu: right-click the display, or Visualization in the main menu
+    fn vis_menu(&self) -> Vec<Item> {
+        let (mode, o) = (self.player.vis.mode, self.player.vis.opt);
+        let mut analyzer: Vec<Item> = vis::STYLES.iter().map(|(s, n)| Item::checked(&format!("{n} style"), Cmd::VisStyle(*s), o.style == *s)).collect();
+        analyzer.extend([
+            Item::sep(),
+            Item::checked("Peaks", Cmd::VisPeaks, o.peaks),
+            Item::sep(),
+            Item::checked("Thin bands", Cmd::VisThin(true), o.thin),
+            Item::checked("Thick bands", Cmd::VisThin(false), !o.thin),
+        ]);
+        let list = |names: &[&str], at: usize, cmd: fn(usize) -> Cmd| names.iter().enumerate().map(|(i, n)| Item::checked(n, cmd(i), i == at)).collect();
+        vec![
+            Item::submenu(
+                "Visualization mode",
+                vec![
+                    Item::checked("Spectrum analyzer", Cmd::VisBars, mode == vis::Mode::Bars),
+                    Item::checked("Oscilloscope", Cmd::VisScope, mode == vis::Mode::Scope),
+                    Item::checked("Off", Cmd::VisOff, mode == vis::Mode::Off),
+                ],
+            ),
+            Item::submenu("Spectrum analyzer options", analyzer),
+            Item::submenu(
+                "Oscilloscope options",
+                vis::SCOPES.iter().map(|(s, n)| Item::checked(&format!("{n} scope"), Cmd::VisScopeStyle(*s), o.scope == *s)).collect(),
+            ),
+            Item::submenu("Refresh rate", list(&vis::RATES, o.rate, Cmd::VisRate)),
+            Item::submenu("Analyzer falloff", list(&vis::SPEEDS, o.falloff, Cmd::VisFalloff)),
+            Item::submenu("Peaks falloff", list(&vis::SPEEDS, o.peak_falloff, Cmd::VisPeakFalloff)),
+        ]
+    }
+
+    fn playback_menu() -> Vec<Item> {
+        vec![
+            Item::new("Previous", Cmd::Prev).hint("Z"),
+            Item::new("Play", Cmd::Play).hint("X"),
+            Item::new("Pause", Cmd::Pause).hint("C"),
+            Item::new("Stop", Cmd::Stop).hint("V"),
+            Item::new("Next", Cmd::Next).hint("B"),
+        ]
+    }
+
+    fn skin_menu(&self) -> Vec<Item> {
+        let mut skins = vec![Item::new("Load skin file...", Cmd::LoadSkin), Item::sep()];
+        skins.extend(prefs::skins(self.skin_path.as_deref()).into_iter().map(|(name, on, cmd)| Item::checked(&name, cmd, on)));
+        skins
+    }
+
+    /// The macOS menu bar, right of the app's own menu: every setting there is, also those of
+    /// Preferences (except the sliders and the tokens)
+    #[cfg(target_os = "macos")]
+    fn menu_bar(&self) -> Vec<(&'static str, Vec<Item>)> {
+        let mut playback = Self::playback_menu();
+        playback.extend([
+            Item::sep(),
+            Item::checked("Repeat", Cmd::Repeat, self.player.repeat),
+            Item::checked("Shuffle", Cmd::Shuffle, self.player.shuffle),
+        ]);
+        let mut presets: Vec<Item> = ui::PRESETS.iter().enumerate().map(|(i, p)| Item::new(p.0, Cmd::Preset(i))).collect();
+        presets.extend([Item::sep(), Item::new("Reset to flat", Cmd::PresetFlat)]);
+        let snap = (0..=config::SNAP_MAX / config::SNAP_STEP)
+            .map(|i| i * config::SNAP_STEP)
+            .map(|px| Item::checked(&if px == 0 { "Off".into() } else { format!("{px} px") }, Cmd::Snap(px), px == self.snap))
+            .collect();
+        let font = (config::FONT_MIN..=config::FONT_MAX).map(|px| Item::checked(&format!("{px} px"), Cmd::FontSize(px), px == ui::pl_font())).collect();
+        vec![
+            (
+                "File",
+                vec![
+                    Item::new("Play file...", Cmd::OpenFiles),
+                    Item::new("Play folder...", Cmd::OpenFolder),
+                    Item::sep(),
+                    Item::new("File info...", Cmd::FileInfo),
+                ],
+            ),
+            ("Playback", playback),
+            (
+                "Options",
+                vec![
+                    Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining),
+                    Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining),
+                    Item::sep(),
+                    Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
+                    Item::checked("Windowshade mode", Cmd::Shade, ui::main_shaded()).hint("Ctrl+W"),
+                    Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
+                    Item::checked("Scroll the song title", Cmd::ScrollTitle, self.scroll_title),
+                    Item::submenu("Snap distance", snap),
+                    Item::sep(),
+                    Item::checked("Playlist editor", Cmd::TogglePl, self.st.pl_visible),
+                    Item::checked("Show track numbers", Cmd::TrackNumbers, self.track_numbers),
+                    Item::submenu("Playlist font size", font),
+                    Item::sep(),
+                    Item::checked("Let AI assistants control mormiAmp", Cmd::McpServer, self.mcp_on),
+                    Item::new("Remote control tokens...", Cmd::PrefsPage(prefs::Page::Remote)),
+                    Item::sep(),
+                    Item::new("Preferences...", Cmd::Preferences).hint("Ctrl+P"),
+                ],
+            ),
+            (
+                "Equalizer",
+                vec![
+                    Item::checked("Show equalizer", Cmd::ToggleEq, self.st.eq_visible),
+                    Item::sep(),
+                    Item::checked("On", Cmd::EqOn, self.st.eq_on),
+                    Item::checked("Auto", Cmd::EqAuto, self.st.eq_auto),
+                    Item::submenu("Presets", presets),
+                ],
+            ),
+            ("Visualization", self.vis_menu()),
+            ("Skins", self.skin_menu()),
+        ]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_menu_bar(&mut self, el: &ActiveEventLoop) {
+        for (cmd, by_key) in menubar::take_chosen() {
+            // while tags are edited, shortcuts are not for the player
+            if !by_key || !self.info.as_ref().is_some_and(|i| i.window.has_focus()) {
+                self.close_popup();
+                self.run_cmd(el, cmd);
+            }
+        }
+        let menus = self.menu_bar();
+        if let Some(m) = &mut self.menubar {
+            m.update(menus);
+        }
+    }
+
     /// The right-click menu, grouped like Winamp's; settings that are rarely changed are in Preferences.
     fn main_menu(&self) -> Vec<Item> {
         let pl = &self.player;
-        let vis = pl.vis.mode;
         let options = vec![
             Item::checked("Time elapsed", Cmd::TimeElapsed, !self.st.remaining).hint("Ctrl+T toggles"),
             Item::checked("Time remaining", Cmd::TimeRemaining, self.st.remaining).hint("Ctrl+T toggles"),
@@ -1060,20 +1240,6 @@ impl App {
             Item::checked("Repeat", Cmd::Repeat, pl.repeat).hint("R"),
             Item::checked("Shuffle", Cmd::Shuffle, pl.shuffle).hint("S"),
         ];
-        let playback = vec![
-            Item::new("Previous", Cmd::Prev).hint("Z"),
-            Item::new("Play", Cmd::Play).hint("X"),
-            Item::new("Pause", Cmd::Pause).hint("C"),
-            Item::new("Stop", Cmd::Stop).hint("V"),
-            Item::new("Next", Cmd::Next).hint("B"),
-        ];
-        let visualization = vec![
-            Item::checked("Spectrum analyzer", Cmd::VisBars, vis == vis::Mode::Bars),
-            Item::checked("Oscilloscope", Cmd::VisScope, vis == vis::Mode::Scope),
-            Item::checked("None", Cmd::VisOff, vis == vis::Mode::Off),
-        ];
-        let mut skins = vec![Item::new("Load skin file...", Cmd::LoadSkin), Item::sep()];
-        skins.extend(prefs::skins(self.skin_path.as_deref()).into_iter().map(|(name, on, cmd)| Item::checked(&name, cmd, on)));
         vec![
             Item::new("Play file...", Cmd::OpenFiles).hint("L"),
             Item::new("Play folder...", Cmd::OpenFolder),
@@ -1084,9 +1250,9 @@ impl App {
             Item::sep(),
             Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
             Item::submenu("Options", options),
-            Item::submenu("Playback", playback),
-            Item::submenu("Visualization", visualization),
-            Item::submenu("Skins", skins),
+            Item::submenu("Playback", Self::playback_menu()),
+            Item::submenu("Visualization", self.vis_menu()),
+            Item::submenu("Skins", self.skin_menu()),
             Item::sep(),
             Item::new("Preferences...", Cmd::Preferences).hint("Ctrl+P"),
             Item::new("Check for updates...", Cmd::CheckUpdates),
@@ -1143,6 +1309,7 @@ impl App {
             remaining: self.st.remaining,
             scroll_title: self.scroll_title,
             vis: self.player.vis.mode,
+            vis_options: self.player.vis.opt,
             repeat: self.player.repeat,
             shuffle: self.player.shuffle,
             numbers: self.track_numbers,
@@ -1606,6 +1773,10 @@ impl ApplicationHandler for App {
         self.st.eq_visible = eq.visible;
         self.st.pl_visible = pl.visible;
         self.media = media::Media::new(&self.wins[0].window, self.proxy.clone());
+        #[cfg(target_os = "macos")]
+        {
+            self.menubar = menubar::MenuBar::new();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1618,6 +1789,10 @@ impl ApplicationHandler for App {
         self.poll_media(event_loop);
         self.poll_updates(event_loop);
         self.poll_menus(event_loop);
+        #[cfg(target_os = "macos")]
+        if Instant::now() >= self.next_tick {
+            self.poll_menu_bar(event_loop);
+        }
         let opened = platform::take_opened();
         if !opened.is_empty() {
             // "Open with": these files replace the playlist and start playing
@@ -1628,7 +1803,9 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let playing = self.player.status == Status::Playing;
         if now >= self.next_tick {
-            self.next_tick = now + Duration::from_millis(if playing { 16 } else { 100 });
+            // on time on average, so that the visualization has its full rate
+            self.next_tick = (self.next_tick + Duration::from_millis(if playing { 14 } else { 100 })).max(now);
+            let mut redraw = !playing;
             let before = self.player.pl.current;
             let changed = self.player.tick(self.st.doubled);
             if let Some(missing) = self.player.take_missing() {
@@ -1654,10 +1831,15 @@ impl ApplicationHandler for App {
             let title = self.player.display_title();
             if title != self.marquee_title {
                 self.marquee_title = title;
-                self.marquee_step = 0;
+                self.marquee_px = 0;
+                self.title_drag = None;
                 self.next_marquee = now + Duration::from_millis(220);
-            } else if now >= self.next_marquee {
-                self.marquee_step += 1;
+                redraw = true;
+            } else if self.title_drag.is_none() && now >= self.next_marquee {
+                if self.scroll_title {
+                    self.marquee_px = self.marquee_offset() + 5;
+                    redraw = true;
+                }
                 self.next_marquee = now + Duration::from_millis(220);
             }
 
@@ -1666,8 +1848,11 @@ impl ApplicationHandler for App {
                     self.st.seek = (self.player.position() / d).clamp(0.0, 1.0) as f32;
                 }
             }
-            self.wins[0].window.request_redraw();
             let sec = self.player.position() as i64;
+            redraw |= self.player.vis_moved || sec != self.last_sec;
+            if redraw {
+                self.wins[0].window.request_redraw();
+            }
             if changed || sec != self.last_sec {
                 self.last_sec = sec;
                 self.wins[2].window.request_redraw();
@@ -1680,6 +1865,11 @@ impl ApplicationHandler for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+    }
+
+    /// Also when macOS ends the app (Cmd+Q, log out): then `run_app` does not return
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.persist();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -1764,6 +1954,14 @@ impl ApplicationHandler for App {
                             self.redraw_all();
                         }
                     }
+                } else if let Some((from, px)) = self.title_drag.filter(|_| index == 0) {
+                    let moved = (x - from).round() as i32;
+                    self.marquee_px = px - moved;
+                    if moved.abs() > 2 {
+                        // not the first half of a double-click
+                        self.last_click = None;
+                    }
+                    self.wins[0].window.request_redraw();
                 } else if self.drag.is_some() {
                     self.drag_to(index);
                 } else if let Some(s) = self.wins[index].touch.slider {
@@ -1794,7 +1992,9 @@ impl ApplicationHandler for App {
                 let w = &self.wins[index];
                 let p = w.window.outer_position().unwrap_or_default();
                 let at = PhysicalPosition::new(p.x + w.cursor.0 as i32, p.y + w.cursor.1 as i32);
-                let items = self.main_menu();
+                let z = self.zoom(index);
+                let on_vis = on_vis_display(self.wins[index].kind, self.wins[index].cursor.0 / z, self.wins[index].cursor.1 / z);
+                let items = if on_vis { self.vis_menu() } else { self.main_menu() };
                 self.open_popup(event_loop, items, at);
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
@@ -1848,7 +2048,7 @@ impl App {
         } else if kind == Kind::Main && y >= 26.0 && y < 39.0 && x >= 36.0 && x < 100.0 {
             // clicking the clock flips elapsed / remaining
             self.set_time_mode(!self.st.remaining);
-        } else if kind == Kind::Main && x >= 24.0 && x < 100.0 && y >= 43.0 && y < 59.0 {
+        } else if on_vis_display(kind, x, y) {
             self.player.vis.cycle();
             self.player.vis.clear();
             self.mark_dirty();
@@ -1883,7 +2083,12 @@ impl App {
                 return;
             }
             self.last_click = Some((Instant::now(), usize::MAX));
-            self.start_drag(index);
+            if self.title_is_long() {
+                // like Winamp: a title that does not fit is dragged to read the rest
+                self.title_drag = Some((x, self.marquee_offset()));
+            } else {
+                self.start_drag(index);
+            }
         } else if kind == Kind::Main && y < 14.0 {
             // double-click on the title bar: windowshade
             let key = usize::MAX - 1;
@@ -1915,6 +2120,10 @@ impl App {
         }
         if self.drag.take().is_some() {
             self.save_layout();
+        }
+        if self.title_drag.take().is_some() {
+            // stays a second where it was left (webamp)
+            self.next_marquee = Instant::now() + Duration::from_secs(1);
         }
         let touch = std::mem::take(&mut self.wins[index].touch);
         if touch.slider == Some(Slider::Seek) {
@@ -2122,6 +2331,11 @@ impl App {
     }
 }
 
+/// Whether a point of a window (in skin pixels) is on the visualization
+fn on_vis_display(kind: Kind, x: f64, y: f64) -> bool {
+    kind == Kind::Main && !ui::main_shaded() && (24.0..100.0).contains(&x) && (43.0..59.0).contains(&y)
+}
+
 /// Draws an unskinned window's contents and shows them
 fn present(window: &Window, surface: &mut Surf, draw: impl FnOnce(&mut Canvas)) {
     let size = window.inner_size();
@@ -2143,5 +2357,4 @@ fn main() {
     platform::install_open_handler();
     let mut app = App::new(event_loop.create_proxy());
     event_loop.run_app(&mut app).expect("run");
-    app.persist();
 }

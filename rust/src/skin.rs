@@ -43,6 +43,8 @@ pub struct Skin {
     pub titlebar: Sheet,
     pub shufrep: Sheet,
     pub numbers: Sheet,
+    /// `numbers` also has a blank and a minus sign (nums_ex.bmp)
+    pub has_minus: bool,
     pub text: Sheet,
     pub posbar: Sheet,
     pub volume: Sheet,
@@ -130,12 +132,16 @@ impl Skin {
             }
         }
 
+        // like Winamp: nums_ex.bmp wins over numbers.bmp
+        let nums_ex = files.get("nums_ex.bmp").map(|b| Sheet::decode(b)).filter(|s| s.w >= 108 && s.h >= 13);
+
         Skin {
             main: sheet("main.bmp"),
             cbuttons: sheet("cbuttons.bmp"),
             titlebar: sheet("titlebar.bmp"),
             shufrep: sheet("shufrep.bmp"),
-            numbers: sheet("numbers.bmp"),
+            has_minus: nums_ex.is_some(),
+            numbers: nums_ex.unwrap_or_else(|| sheet("numbers.bmp")),
             text: sheet("text.bmp"),
             posbar: sheet("posbar.bmp"),
             volume: sheet("volume.bmp"),

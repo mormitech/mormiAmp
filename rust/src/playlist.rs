@@ -234,12 +234,12 @@ const SHARE: &str = "#MORMIAMP-SHARE:";
 
 /// The app's own playlist, remembered between runs: it also has the addresses of the shares the songs are on.
 /// Playlists saved by the user do not, they may be given to others.
-pub fn save_session(p: &Path, entries: &[Entry], shares: &[Share]) -> std::io::Result<()> {
+pub fn session(entries: &[Entry], shares: &[Share]) -> String {
     let mut s = m3u(entries);
     for x in shares.iter().filter(|x| entries.iter().any(|e| e.path.starts_with(&x.mount))) {
         s.push_str(&format!("{SHARE}{}\t{}\n", x.url, x.mount.display()));
     }
-    fs::write(p, s)
+    s
 }
 
 pub fn load_shares(p: &Path) -> Vec<Share> {
@@ -278,7 +278,7 @@ mod tests {
         pl.add(vec!["/Volumes/music/a b.mp3".into(), "/nonexistent/c.mp3".into()]);
         let music = Share { mount: "/Volumes/music".into(), url: "smb://me@nas.local/music".into() };
         let unused = Share { mount: "/Volumes/video".into(), url: "smb://me@nas.local/video".into() };
-        save_session(&f, &pl.entries, &[music.clone(), unused]).unwrap();
+        fs::write(&f, session(&pl.entries, &[music.clone(), unused])).unwrap();
         assert_eq!(load_m3u(&f), [PathBuf::from("/Volumes/music/a b.mp3"), PathBuf::from("/nonexistent/c.mp3")]);
         assert_eq!(load_shares(&f), [music]);
         save_m3u(&f, &pl.entries).unwrap();

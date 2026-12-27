@@ -4,7 +4,7 @@ use crate::{
     player::{Player, Status},
     skin::{Sheet, Skin},
     ui::{Btn, Kind, Menu, Slider, State, Touch},
-    vis::{Mode, HEIGHT, WIDTH},
+    vis::{Mode, Style, HEIGHT, WIDTH},
 };
 
 /// Everything a window needs to draw itself
@@ -286,8 +286,12 @@ fn clock(c: &mut Canvas, k: &Skin, secs: i64, minus: bool) {
     c.blit(&k.numbers, d(m), 0, 9, 13, 60, 26);
     c.blit(&k.numbers, d(s / 10), 0, 9, 13, 78, 26);
     c.blit(&k.numbers, d(s), 0, 9, 13, 90, 26);
-    if minus {
-        c.fill(44, 32, 5, 1, k.numbers.get(8 * 9 + 4, 6));
+    // Winamp has the sign in a digit cell of its own at x 36
+    if k.has_minus {
+        c.blit(&k.numbers, if minus { 99 } else { 90 }, 0, 9, 13, 36, 26);
+    } else if minus {
+        // the middle of the "2"
+        c.blit(&k.numbers, 20, 6, 5, 1, 38, 32);
     }
 }
 
@@ -365,19 +369,25 @@ fn main(c: &mut Canvas, k: &Skin, v: &View) {
     // spectrum / scope (ported from webamp's VisPainter)
     if playing {
         let push = crate::vis::push_down(st.doubled);
+        let opt = p.vis.opt;
         match p.vis.mode {
             Mode::Bars => {
                 for x in 0..WIDTH {
-                    if x % 4 == 3 {
+                    if x % 4 == 3 && !opt.thin {
                         continue;
                     }
-                    let h = p.vis.bar[x].min(HEIGHT);
-                    for row in (HEIGHT - h).max(0)..HEIGHT {
-                        let ci = (2 - push + row).clamp(0, 23) as usize;
+                    let top = (HEIGHT - p.vis.bar[x]).max(0);
+                    for row in top..HEIGHT {
+                        let shade = match opt.style {
+                            Style::Normal => row,
+                            Style::Fire => row - top,
+                            Style::Line => top,
+                        };
+                        let ci = (2 - push + shade).clamp(0, 23) as usize;
                         c.fill(24 + x as i32, 43 + row, 1, 1, k.vis[ci]);
                     }
                     let py = HEIGHT - p.vis.peak[x];
-                    if p.vis.peak[x] > 0 && (0..HEIGHT).contains(&py) {
+                    if opt.peaks && p.vis.peak[x] > 0 && (0..HEIGHT).contains(&py) {
                         c.fill(24 + x as i32, 43 + py, 1, 1, k.vis[23]);
                     }
                 }

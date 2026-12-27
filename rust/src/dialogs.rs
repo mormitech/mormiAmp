@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use softbuffer::Surface;
 use winit::window::Window;
 
-use crate::{draw::Canvas, font::Font, meta::Meta};
+use crate::{draw::Canvas, font::Font, meta::Meta, prefs::Page, vis};
 
 type Surf = Surface<Arc<Window>, Arc<Window>>;
 
@@ -31,6 +31,17 @@ pub enum Cmd {
     VisBars,
     VisScope,
     VisOff,
+    VisStyle(vis::Style),
+    VisPeaks,
+    VisThin(bool),
+    VisScopeStyle(vis::Scope),
+    VisRate(usize),
+    VisFalloff(usize),
+    VisPeakFalloff(usize),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    EqOn,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    EqAuto,
     Prev,
     Play,
     Pause,
@@ -46,12 +57,13 @@ pub enum Cmd {
     CheckUpdates,
     AlwaysOnTop,
     Preferences,
-    SnapLess,
-    SnapMore,
+    /// Preferences, opened on this page
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    PrefsPage(Page),
+    Snap(i32),
     ScrollTitle,
     TrackNumbers,
-    FontSmaller,
-    FontLarger,
+    FontSize(i32),
     McpServer,
     NewToken,
     TokenScope(u8),
@@ -63,7 +75,7 @@ pub enum Cmd {
     RemoveToken(usize),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Item {
     pub label: String,
     /// shortcut shown on the right

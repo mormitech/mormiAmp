@@ -4,8 +4,6 @@
 //! Winamp's vis_classic): same FFT, same log mapping, same fall-off and peak
 //! behaviour, so the little display moves like the original.
 
-use std::f32::consts::PI;
-
 pub const WIDTH: usize = 75;
 pub const HEIGHT: i32 = 16;
 
@@ -14,6 +12,70 @@ pub enum Mode {
     Bars,
     Scope,
     Off,
+}
+
+/// How the analyzer's bars are coloured
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    /// each height has its own colour
+    Normal,
+    /// the colours hang from the top of the bar
+    Fire,
+    /// the whole bar has the colour of its top
+    Line,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    Dots,
+    Lines,
+    Solid,
+}
+
+pub const STYLES: [(Style, &str); 3] = [(Style::Normal, "Normal"), (Style::Fire, "Fire"), (Style::Line, "Line")];
+pub const SCOPES: [(Scope, &str); 3] = [(Scope::Dots, "Dot"), (Scope::Lines, "Line"), (Scope::Solid, "Solid")];
+/// Refresh rates: every 1st, 2nd, 4th or 8th frame of 14 ms
+pub const RATES: [&str; 4] = ["Full (~70 fps)", "Half (~35 fps)", "Quarter (~18 fps)", "Eighth (~9 fps)"];
+pub const SPEEDS: [&str; 5] = ["Slowest", "Slow", "Medium", "Fast", "Fastest"];
+/// Winamp's fall-off per frame: bars in 1/16 pixels, peaks as the growth of their speed
+const BAR_FALL: [f32; 5] = [3.0, 6.0, 12.0, 16.0, 32.0];
+const PEAK_FALL: [f32; 5] = [1.05, 1.1, 1.2, 1.4, 1.6];
+
+/// The settings of Winamp's visualization menu. The numbers index the lists above.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Options {
+    pub style: Style,
+    pub peaks: bool,
+    pub thin: bool,
+    pub scope: Scope,
+    pub rate: usize,
+    pub falloff: usize,
+    pub peak_falloff: usize,
+}
+
+impl Default for Options {
+    /// A fresh Winamp, but at the full refresh rate
+    fn default() -> Self {
+        Options { style: Style::Normal, peaks: true, thin: false, scope: Scope::Lines, rate: 0, falloff: 2, peak_falloff: 1 }
+    }
+}
+
+impl Options {
+    pub fn format(&self) -> String {
+        let style = STYLES.iter().position(|s| s.0 == self.style).unwrap_or(0);
+        let scope = SCOPES.iter().position(|s| s.0 == self.scope).unwrap_or(1);
+        format!("{style},{},{},{scope},{},{},{}", self.peaks as i32, self.thin as i32, self.rate, self.falloff, self.peak_falloff)
+    }
+
+    /// `None` when anything is missing or out of range
+    pub fn parse(s: &str) -> Option<Options> {
+        let n: Vec<usize> = s.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+        let [style, peaks, thin, scope, rate, falloff, peak_falloff] = n[..] else { return None };
+        if rate >= RATES.len() || falloff >= SPEEDS.len() || peak_falloff >= SPEEDS.len() {
+            return None;
+        }
+        Some(Options { style: STYLES.get(style)?.0, peaks: peaks != 0, thin: thin != 0, scope: SCOPES.get(scope)?.0, rate, falloff, peak_falloff })
+    }
 }
 
 /// FFT from Nullsoft's visualisation code: 1024 samples in, 512 equalised magnitudes out.
@@ -99,6 +161,8 @@ impl Fft {
 
 pub struct Vis {
     pub mode: Mode,
+    pub opt: Options,
+    frame: u32,
     fft: Fft,
     sa_peaks: [i16; WIDTH],
     sa_data2: [f32; WIDTH],
@@ -124,6 +188,8 @@ impl Vis {
     pub fn new() -> Vis {
         Vis {
             mode: Mode::Bars,
+            opt: Options::default(),
+            frame: 0,
             fft: Fft::new(),
             sa_peaks: [0; WIDTH],
             sa_data2: [0.0; WIDTH],
@@ -150,6 +216,12 @@ impl Vis {
         self.bar = [0; WIDTH];
         self.peak = [0; WIDTH];
         self.scope = [(0, 0, 0); WIDTH];
+    }
+
+    /// Counts a frame of the full rate; whether the display changes on it at the chosen rate
+    pub fn due(&mut self) -> bool {
+        self.frame = self.frame.wrapping_add(1);
+        self.frame % (1 << self.opt.rate) == 0
     }
 
     /// `samples` are the most recent 1024 output samples (-1..1), oldest first.
@@ -192,21 +264,21 @@ impl Vis {
 
         let max_height = 15i16;
         for x in 0..WIDTH {
-            // "wide" bandwidth: groups of four columns share their average
-            let chunk = x & !3;
-            let avg = if chunk + 3 >= WIDTH {
-                0.0
+            let level = if self.opt.thin {
+                sample[x]
             } else {
-                (sample[chunk] + sample[chunk + 1] + sample[chunk + 2] + sample[chunk + 3]) / 4.0
+                // thick bands: groups of four columns share their average (the last group has three)
+                let chunk = x & !3;
+                sample[chunk..(chunk + 4).min(WIDTH)].iter().sum::<f32>() / 4.0
             };
-            let mut data = avg as i16;
+            let mut data = level as i16;
             if data >= max_height {
                 data = max_height;
             }
             if self.sa_peaks[x] >= max_height * 256 {
                 self.sa_peaks[x] = max_height * 256;
             }
-            self.sa_falloff[x] -= 12.0 / 16.0;
+            self.sa_falloff[x] -= BAR_FALL[self.opt.falloff] / 16.0;
             if self.sa_falloff[x] <= data as f32 {
                 self.sa_falloff[x] = data as f32;
             }
@@ -216,7 +288,7 @@ impl Vis {
             }
             let mut bar_peak = self.sa_peaks[x] / 256;
             self.sa_peaks[x] -= self.sa_data2[x].round() as i16;
-            self.sa_data2[x] *= 1.1;
+            self.sa_data2[x] *= PEAK_FALL[self.opt.peak_falloff];
             if self.sa_peaks[x] <= 0 {
                 self.sa_peaks[x] = 0;
             }
@@ -241,9 +313,16 @@ impl Vis {
             }
             let (mut top, mut bottom) = (y, self.last_y);
             self.last_y = y;
-            if bottom < top {
-                std::mem::swap(&mut top, &mut bottom);
-                top += 1;
+            match self.opt.scope {
+                Scope::Dots => bottom = top,
+                // filled from the middle
+                Scope::Solid if y >= 8 => (top, bottom) = (8, y),
+                Scope::Solid => bottom = 7,
+                Scope::Lines if bottom < top => {
+                    std::mem::swap(&mut top, &mut bottom);
+                    top += 1;
+                }
+                Scope::Lines => {}
             }
             let color = match v {
                 14.. => 4,
@@ -260,5 +339,70 @@ impl Vis {
     }
 }
 
-#[allow(dead_code)]
-const _: f32 = PI;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(level: f32) -> Vec<f32> {
+        (0..1024).map(|i| (i as f32 * 0.35).sin() * level).collect()
+    }
+
+    fn with(opt: Options, mode: Mode) -> Vis {
+        Vis { opt, mode, ..Vis::new() }
+    }
+
+    #[test]
+    fn options_survive_a_round_trip_and_bad_ones_are_refused() {
+        let o = Options { style: Style::Line, peaks: false, thin: true, scope: Scope::Solid, rate: 3, falloff: 4, peak_falloff: 0 };
+        assert_eq!(Options::parse(&o.format()), Some(o));
+        assert_eq!(Options::parse(&Options::default().format()), Some(Options::default()));
+        for bad in ["", "0,1,0,1,0,2", "3,1,0,1,0,2,1", "0,1,0,1,4,2,1", "0,1,0,1,0,5,1", "0,1,0,x,0,2,1"] {
+            assert_eq!(Options::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn thick_bands_share_a_height_and_thin_ones_do_not() {
+        let mut v = with(Options::default(), Mode::Bars);
+        v.update(&tone(0.8), true);
+        assert!(v.bar.iter().any(|b| *b > 0));
+        assert!(v.bar.chunks(4).all(|c| c.iter().all(|b| *b == c[0])));
+        let mut v = with(Options { thin: true, ..Options::default() }, Mode::Bars);
+        v.update(&tone(0.8), true);
+        assert!(v.bar.chunks(4).any(|c| c.iter().any(|b| *b != c[0])));
+    }
+
+    #[test]
+    fn faster_falloff_empties_the_display_sooner() {
+        let frames = |falloff| {
+            let mut v = with(Options { falloff, ..Options::default() }, Mode::Bars);
+            v.update(&tone(0.8), true);
+            (1..1000).find(|_| {
+                v.update(&[0.0; 1024], true);
+                v.bar.iter().all(|b| *b == 0)
+            })
+        };
+        let n: Vec<_> = (0..SPEEDS.len()).map(|f| frames(f).unwrap()).collect();
+        assert!(n.windows(2).all(|w| w[0] > w[1]), "{n:?}");
+    }
+
+    #[test]
+    fn scope_styles() {
+        let run = |scope| {
+            let mut v = with(Options { scope, ..Options::default() }, Mode::Scope);
+            v.update(&tone(0.8), true);
+            v.scope
+        };
+        assert!(run(Scope::Dots).iter().all(|(t, b, _)| t == b));
+        assert!(run(Scope::Solid).iter().all(|(t, b, _)| *t == 8 || *b == 7));
+        assert!(run(Scope::Lines).iter().any(|(t, b, _)| t < b));
+    }
+
+    #[test]
+    fn lower_rates_skip_frames() {
+        for (rate, n) in [(0, 80), (1, 40), (2, 20), (3, 10)] {
+            let mut v = with(Options { rate, ..Options::default() }, Mode::Bars);
+            assert_eq!((0..80).filter(|_| v.due()).count(), n);
+        }
+    }
+}
