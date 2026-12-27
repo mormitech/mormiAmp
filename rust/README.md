@@ -8,6 +8,7 @@ A Winamp-style player written in Rust, replacing the Electron version. It runs o
 - **Playlist**: add files or folders (button, drag and drop, command line), select, remove, crop, sort, reverse, randomize, M3U load/save, double-click to play, remembered between runs.
 - **Drag and drop**: files and folders dropped on the playlist window are added and wait for their turn, the current song goes on. Dropped on the main window or the equalizer, they are added and play at once.
 - **Network shares and removable disks**: a song goes on where it stopped when its disk answers again. On macOS the player remembers which share a song came from and connects it again when you play it (macOS asks for the password if it is not in the keychain). A song that cannot be played says why in the title and is faded in the playlist.
+- **System media controls**: the current song shows up in Now Playing on macOS (Control Center, menu bar, lock screen), in the media controls of Windows, and on Linux in desktops that support MPRIS (GNOME, KDE, `playerctl`). Their buttons and the keyboard's media keys control the player, also in the background.
 - **File info**: double-click the main window's title bar (or MISC → file info) to edit ID3/Vorbis/MP4 tags.
 
 Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/webamp) follows it: the visualizer (its FFT, fall-off and peaks), EQ filters and presets, balance snapping, the equalizer graph spline, the marquee, snap distance and key bindings.
