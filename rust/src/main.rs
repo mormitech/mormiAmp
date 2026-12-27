@@ -15,6 +15,7 @@ mod draw;
 mod font;
 mod geom;
 mod mcp;
+mod media;
 mod meta;
 mod platform;
 mod player;
@@ -152,11 +153,14 @@ struct App {
     /// how MCP requests reach the app, and the ones waiting
     remote: mcp::Remote,
     jobs: std::sync::mpsc::Receiver<mcp::Job>,
+    /// the system's media controls, once there is a window
+    media: Option<media::Media>,
+    proxy: EventLoopProxy<()>,
 }
 
 impl App {
     fn new(proxy: EventLoopProxy<()>) -> Self {
-        let (remote, jobs) = mcp::Remote::new(proxy);
+        let (remote, jobs) = mcp::Remote::new(proxy.clone());
         let settings = config::load_settings();
         let skin_path = settings.skin.clone();
         let skin = match skin_path.as_deref().and_then(Self::skin_bytes) {
@@ -237,6 +241,8 @@ impl App {
             mcp: Err(String::new()),
             remote,
             jobs,
+            media: None,
+            proxy,
         };
         app.start_mcp();
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -1599,6 +1605,7 @@ impl ApplicationHandler for App {
         self.create(event_loop, Kind::Playlist, origin.0 + pl.dx as f64, origin.1 + pl.dy as f64, pl.visible);
         self.st.eq_visible = eq.visible;
         self.st.pl_visible = pl.visible;
+        self.media = media::Media::new(&self.wins[0].window, self.proxy.clone());
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1608,6 +1615,7 @@ impl ApplicationHandler for App {
         while let Ok(job) = self.jobs.try_recv() {
             job(self, event_loop);
         }
+        self.poll_media(event_loop);
         self.poll_updates(event_loop);
         self.poll_menus(event_loop);
         let opened = platform::take_opened();
@@ -1636,6 +1644,10 @@ impl ApplicationHandler for App {
                 if let Some(c) = self.player.pl.current {
                     self.player.pl.reveal(c, rows());
                 }
+            }
+
+            if let Some(m) = &mut self.media {
+                m.update(&self.player, self.st.volume);
             }
 
             // marquee: webamp moves it one character every 220 ms
