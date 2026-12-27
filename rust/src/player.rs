@@ -64,6 +64,8 @@ pub struct Player {
     pub shuffle: bool,
     pub repeat: bool,
     pub vis: Vis,
+    /// the last tick changed the visualization
+    pub vis_moved: bool,
     loader: Loader,
     /// Properties of the track being played (bitrate, sample rate...)
     pub info: Option<Meta>,
@@ -94,6 +96,7 @@ impl Player {
             shuffle: false,
             repeat: false,
             vis: Vis::new(),
+            vis_moved: false,
             loader: Loader::new(),
             info: None,
             rng: std::time::SystemTime::now()
@@ -514,7 +517,8 @@ impl Player {
             }
             changed = true;
         }
-        if self.status == Status::Playing {
+        self.vis_moved = self.status == Status::Playing && self.vis.due();
+        if self.vis_moved {
             let samples = self.engine.snapshot();
             self.vis.update(&samples, doubled);
         }

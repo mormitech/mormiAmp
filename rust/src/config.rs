@@ -3,6 +3,8 @@
 
 use std::{fs, path::PathBuf};
 
+use crate::vis;
+
 /// Position of a sub window relative to the main window, in logical pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct Sub {
@@ -53,6 +55,7 @@ pub struct Settings {
     pub repeat: bool,
     pub remaining: bool,
     pub vis: u8,
+    pub vis_options: vis::Options,
     pub skin: Option<String>,
     pub current: Option<usize>,
     pub on_top: bool,
@@ -87,6 +90,7 @@ impl Default for Settings {
             repeat: false,
             remaining: false,
             vis: 0,
+            vis_options: vis::Options::default(),
             skin: None,
             current: None,
             on_top: false,
@@ -129,6 +133,7 @@ fn parse_settings(text: &str) -> Settings {
             "repeat" => s.repeat = v == "1",
             "remaining" => s.remaining = v == "1",
             "vis" => s.vis = v.parse().unwrap_or(0),
+            "vis_options" => s.vis_options = vis::Options::parse(v).unwrap_or_default(),
             "skin" if !v.is_empty() => s.skin = Some(v.to_string()),
             "current" => s.current = v.parse().ok(),
             "on_top" => s.on_top = v == "1",
@@ -150,19 +155,27 @@ fn parse_settings(text: &str) -> Settings {
     s
 }
 
-pub fn save_settings(s: &Settings) {
+/// Writes what changed since `known`, the settings this mormiAmp last read or wrote. The rest stays
+/// as it is in the file: another running mormiAmp may have changed it.
+pub fn save_settings(s: &Settings, known: &Settings) {
     let Some(dir) = dir() else { return };
     let _ = fs::create_dir_all(&dir);
     let tmp = dir.join("settings.tmp");
-    if fs::write(&tmp, format_settings(s)).is_ok() {
+    if fs::write(&tmp, merge(&load_settings(), known, s)).is_ok() {
         let _ = fs::rename(tmp, dir.join("settings.txt"));
     }
+}
+
+fn merge(file: &Settings, known: &Settings, now: &Settings) -> String {
+    // the same keys in the same order in all three
+    let (file, known, now) = (format_settings(file), format_settings(known), format_settings(now));
+    file.lines().zip(known.lines()).zip(now.lines()).map(|((f, k), n)| format!("{}\n", if n == k { f } else { n })).collect()
 }
 
 fn format_settings(s: &Settings) -> String {
     let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
     format!(
-        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\nmcp {}\nmcp_port {}\n",
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nvis_options {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\nmcp {}\nmcp_port {}\n",
         s.volume,
         s.balance,
         s.eq_on as i32,
@@ -172,6 +185,7 @@ fn format_settings(s: &Settings) -> String {
         s.repeat as i32,
         s.remaining as i32,
         s.vis,
+        s.vis_options.format(),
         s.skin.clone().unwrap_or_default(),
         s.current.map(|c| c.to_string()).unwrap_or_default(),
         s.on_top as i32,
@@ -207,7 +221,13 @@ pub fn load() -> Option<Saved> {
     Some(Saved { main: main?, doubled, eq: eq?, pl: pl? })
 }
 
-pub fn save(s: &Saved) {
+/// What the layout file says now
+pub fn layout_text() -> String {
+    path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default()
+}
+
+/// Writes the layout unless it is still `known`, what this mormiAmp last read or wrote
+pub fn save(s: &Saved, known: &mut String) {
     let Some(path) = path() else { return };
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -216,9 +236,13 @@ pub fn save(s: &Saved) {
         "main {} {} {}\nequalizer {} {} {}\nplaylist {} {} {}\n",
         s.main.0, s.main.1, s.doubled as i32, s.eq.dx, s.eq.dy, s.eq.visible as i32, s.pl.dx, s.pl.dy, s.pl.visible as i32
     );
+    if text == *known {
+        return;
+    }
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, text).is_ok() {
+    if fs::write(&tmp, &text).is_ok() {
         let _ = fs::rename(tmp, path);
+        *known = text;
     }
 }
 
@@ -228,9 +252,21 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, mcp: false, mcp_port: 5000, ..Settings::default() };
+        let vis_options = vis::Options { thin: true, rate: 2, ..Default::default() };
+        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, mcp: false, mcp_port: 5000, vis_options, ..Settings::default() };
         let back = parse_settings(&format_settings(&s));
         assert_eq!(format!("{s:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn two_players_keep_each_others_changes() {
+        let start = Settings::default();
+        let theirs = Settings { pl_font: 14, skin: Some("builtin:2".into()), ..start.clone() };
+        let ours = Settings { volume: 0.3, ..start.clone() };
+        let both = parse_settings(&merge(&theirs, &start, &ours));
+        assert_eq!((both.pl_font, both.skin.as_deref(), both.volume), (14, Some("builtin:2"), 0.3));
+        // changing something back counts as a change
+        assert_eq!(parse_settings(&merge(&theirs, &theirs, &start)).pl_font, 8);
     }
 
     #[test]

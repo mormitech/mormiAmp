@@ -5,6 +5,8 @@ A Winamp-style player written in Rust, replacing the Electron version. It runs o
 - **Skins**: classic `.wsz` skins (drop one on a window, or right-click → Skins → Load skin file). Seven skins ship inside the app.
 - **Windows**: main, equalizer and playlist are separate borderless windows that dock and snap to each other. `Ctrl+D` doubles the main window. The layout is remembered.
 - **Audio**: MP3, FLAC, OGG/Vorbis, WAV, AAC/M4A and more (symphonia + cpal). 10-band equalizer (low shelf, 8 peaking, high shelf, like webamp), preamp, volume, balance, spectrum analyzer and oscilloscope.
+- **Visualization**: Winamp's options, with a right-click on the display: normal, fire or line style, peaks, thin or thick bands, falloff speeds, dot, line or solid oscilloscope, and the refresh rate. A click switches between analyzer, oscilloscope and off.
+- **Long titles**: drag the scrolling title left or right to read all of it, like in Winamp.
 - **Playlist**: add files or folders (button, drag and drop, command line), select, remove, crop, sort, reverse, randomize, M3U load/save, double-click to play, remembered between runs.
 - **Drag and drop**: files and folders dropped on the playlist window are added and wait for their turn, the current song goes on. Dropped on the main window or the equalizer, they are added and play at once.
 - **Network shares and removable disks**: a song goes on where it stopped when its disk answers again. On macOS the player remembers which share a song came from and connects it again when you play it (macOS asks for the password if it is not in the keychain). A song that cannot be played says why in the title and is faded in the playlist.
@@ -32,7 +34,7 @@ Behaviour that has a counterpart in [webamp](https://github.com/captbaritone/web
 | `Alt+F` | main menu |
 | `Ctrl+P` | preferences |
 
-Right-click any window for the menu; it is grouped like Winamp's, with Options, Playback, Visualization and Skins submenus. **Preferences** also has the settings that are rarely changed: snap distance, title scrolling, track numbers and the playlist font size. `Cmd` works like `Ctrl` on macOS.
+Right-click any window for the menu; it is grouped like Winamp's, with Options, Playback, Visualization and Skins submenus. **Preferences** also has the settings that are rarely changed: snap distance, title scrolling, track numbers and the playlist font size. On macOS the menu bar has all of these settings too. `Cmd` works like `Ctrl` on macOS.
 
 ## Control it from an AI assistant (MCP)
 
@@ -75,4 +77,4 @@ Linux: unpack the tar.gz and run `./install.sh` (adds the menu entry, so "Open w
 
 Linux needs the ALSA headers (`libasound2-dev`).
 
-Settings live in `~/Library/Application Support/mormiAmp` (macOS), `%APPDATA%\mormiAmp` (Windows) or `~/.config/mormiAmp` (Linux).
+All settings are remembered between runs. When two copies of mormiAmp run at once, each saves only what was changed in it. They live in `~/Library/Application Support/mormiAmp` (macOS), `%APPDATA%\mormiAmp` (Windows) or `~/.config/mormiAmp` (Linux).

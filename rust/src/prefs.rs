@@ -7,6 +7,7 @@ use softbuffer::Surface;
 use winit::window::Window;
 
 use crate::{
+    config::SNAP_STEP,
     dialogs::Cmd,
     draw::Canvas,
     font::Font,
@@ -15,7 +16,7 @@ use crate::{
 };
 
 pub const W: f32 = 480.0;
-pub const H: f32 = 380.0;
+pub const H: f32 = 456.0;
 const SIDE: f32 = 116.0;
 const LEFT: f32 = SIDE + 20.0;
 const ROW: f32 = 24.0;
@@ -26,14 +27,16 @@ const BTN_H: f32 = 24.0;
 pub enum Page {
     General,
     Display,
+    Visualization,
     Playlist,
     Skins,
     Remote,
 }
 
-pub const PAGES: [(Page, &str); 5] = [
+pub const PAGES: [(Page, &str); 6] = [
     (Page::General, "General"),
     (Page::Display, "Display"),
+    (Page::Visualization, "Visualization"),
     (Page::Playlist, "Playlist"),
     (Page::Skins, "Skins"),
     (Page::Remote, "Remote control"),
@@ -50,6 +53,7 @@ pub struct Values {
     pub remaining: bool,
     pub scroll_title: bool,
     pub vis: vis::Mode,
+    pub vis_options: vis::Options,
     pub repeat: bool,
     pub shuffle: bool,
     pub numbers: bool,
@@ -147,7 +151,7 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
             add("Windows", Control::Heading);
             add("Always on top", Control::Check(v.on_top, Cmd::AlwaysOnTop));
             let snap = if v.snap == 0 { "Off".to_string() } else { format!("{} px", v.snap) };
-            add("Snap distance", Control::Stepper(snap, Cmd::SnapLess, Cmd::SnapMore));
+            add("Snap distance", Control::Stepper(snap, Cmd::Snap(v.snap - SNAP_STEP), Cmd::Snap(v.snap + SNAP_STEP)));
             add("Updates", Control::Heading);
             add(&format!("mormiAmp {}", v.version), Control::Text);
             add(if v.checking { "Checking..." } else { "Check for updates..." }, Control::Button(Cmd::CheckUpdates));
@@ -160,15 +164,37 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
             add("Time", Control::Heading);
             add("Elapsed", Control::Radio(!v.remaining, Cmd::TimeElapsed));
             add("Remaining", Control::Radio(v.remaining, Cmd::TimeRemaining));
+        }
+        Page::Visualization => {
+            let o = v.vis_options;
+            let step = |names: &[&str], at: usize, cmd: fn(usize) -> Cmd| {
+                Control::Stepper(names[at].to_string(), cmd(at.saturating_sub(1)), cmd((at + 1).min(names.len() - 1)))
+            };
             add("Visualization", Control::Heading);
             add("Spectrum analyzer", Control::Radio(v.vis == vis::Mode::Bars, Cmd::VisBars));
             add("Oscilloscope", Control::Radio(v.vis == vis::Mode::Scope, Cmd::VisScope));
-            add("None", Control::Radio(v.vis == vis::Mode::Off, Cmd::VisOff));
+            add("Off", Control::Radio(v.vis == vis::Mode::Off, Cmd::VisOff));
+            // slower on the left, like the other two
+            let slower = (o.rate + 1).min(vis::RATES.len() - 1);
+            let rate = vis::RATES[o.rate].split(['(', ')']).nth(1).unwrap_or_default().to_string();
+            add("Refresh rate", Control::Stepper(rate, Cmd::VisRate(slower), Cmd::VisRate(o.rate.saturating_sub(1))));
+            add("Spectrum analyzer", Control::Heading);
+            for (s, name) in vis::STYLES {
+                add(&format!("{name} style"), Control::Radio(o.style == s, Cmd::VisStyle(s)));
+            }
+            add("Show peaks", Control::Check(o.peaks, Cmd::VisPeaks));
+            add("Thin bands", Control::Check(o.thin, Cmd::VisThin(!o.thin)));
+            add("Analyzer falloff", step(&vis::SPEEDS, o.falloff, Cmd::VisFalloff));
+            add("Peaks falloff", step(&vis::SPEEDS, o.peak_falloff, Cmd::VisPeakFalloff));
+            add("Oscilloscope", Control::Heading);
+            for (s, name) in vis::SCOPES {
+                add(&format!("{name} scope"), Control::Radio(o.scope == s, Cmd::VisScopeStyle(s)));
+            }
         }
         Page::Playlist => {
             add("Playlist window", Control::Heading);
             add("Show track numbers", Control::Check(v.numbers, Cmd::TrackNumbers));
-            add("Font size", Control::Stepper(format!("{} px", v.font_px), Cmd::FontSmaller, Cmd::FontLarger));
+            add("Font size", Control::Stepper(format!("{} px", v.font_px), Cmd::FontSize(v.font_px - 1), Cmd::FontSize(v.font_px + 1)));
             add("Playback", Control::Heading);
             add("Repeat", Control::Check(v.repeat, Cmd::Repeat));
             add("Shuffle", Control::Check(v.shuffle, Cmd::Shuffle));
@@ -433,6 +459,7 @@ mod tests {
             remaining: false,
             scroll_title: true,
             vis: vis::Mode::Bars,
+            vis_options: vis::Options::default(),
             repeat: false,
             shuffle: true,
             numbers: true,
