@@ -15,7 +15,7 @@ sum() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -
 mkdir "$WORK/release" && cd "$WORK/release"
 case "$(uname -s)" in
   Darwin) EXE="$APP/Contents/MacOS/mormiamp"; curl -fsSLO $URL/mormiAmp-macos-arm64.zip; ditto -x -k ./*.zip .; NEW=mormiAmp.app/Contents/MacOS/mormiamp ;;
-  MINGW*|MSYS*) EXE="$APP"; curl -fsSLO $URL/mormiAmp-windows-x64.zip; unzip -q ./*.zip; NEW=mormiamp.exe ;;
+  MINGW*|MSYS*) EXE="$APP"; curl -fsSLO $URL/mormiAmp-windows-x64.zip; "$SYSTEMROOT/System32/tar.exe" -xf mormiAmp-windows-x64.zip; NEW=mormiamp.exe ;;
   *) EXE="$APP"; curl -fsSLO $URL/mormiAmp-linux-x64.tar.gz; tar -xzf ./*.tar.gz; NEW=mormiamp ;;
 esac
 WANT="$(sum "$NEW")"
