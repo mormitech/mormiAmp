@@ -43,6 +43,7 @@ mormiAmp is an [MCP](https://modelcontextprotocol.io) server while it runs. Assi
 - **play**: play, pause, stop, next, previous, seek, volume, balance, shuffle, repeat, equalizer and presets
 - **manage the playlist**: list and search tracks, open files, folders and M3U lists, remove, move, sort, clear, save
 - **read tags**: ID3/Vorbis/MP4 tags and audio properties of the current or any other track, and edit them
+- **read the log**: what the player did and what went wrong, for example "what did mormiAmp do in the last 10 minutes, and was there an error?"
 - **the rest**: status, version, update check, windows, visualization, skins, quit
 
 On the same computer, let the client start `mormiamp mcp`; it needs no other setup and starts the player when it is not running:
@@ -57,11 +58,17 @@ From another computer on the local network, use the address shown in **Preferenc
 claude mcp add --transport http mormiamp http://192.168.1.2:47800/mcp
 ```
 
-This computer and the local network (private and link-local IPv4 addresses) connect without a password: any device there can control the player, see the names of your files, edit the tags of the songs in the playlist and save playlist files. Turn the server off in Preferences on a network you do not trust. Use the computer's IP address or its plain name (`my-pc`, `mac-mini.local`); under other names a token is needed. Requests from web pages are refused.
+This computer and the local network (private and link-local IPv4 addresses) connect without a password: any device there can control the player, see the names of your files, read the log, edit the tags of the songs in the playlist and save playlist files. Turn the server off in Preferences on a network you do not trust. Use the computer's IP address or its plain name (`my-pc`, `mac-mini.local`); under other names a token is needed. Requests from web pages are refused.
 
-From outside the local network a token is needed. Create one in **Preferences → Remote control**: choose what it may do (control playback, change the playlist, edit tags, change windows and skins, or everything) and how long it is valid, from a day to forever. It is copied to the clipboard; add it with `--header "Authorization: Bearer <token>"`. Copy or remove tokens on the same page. While there is no valid token, connections from outside are dropped. The connection is not encrypted, so reach it through a VPN or an HTTPS proxy rather than an open port on the router. What a VPN, proxy or router passes on under a local address counts as local.
+From outside the local network a token is needed. Create one in **Preferences → Remote control**: choose what it may do (control playback, change the playlist, edit tags, change windows and skins and read the log, or everything) and how long it is valid, from a day to forever. It is copied to the clipboard; add it with `--header "Authorization: Bearer <token>"`. Copy or remove tokens on the same page. While there is no valid token, connections from outside are dropped. The connection is not encrypted, so reach it through a VPN or an HTTPS proxy rather than an open port on the router. What a VPN, proxy or router passes on under a local address counts as local.
 
 `mcp_port` in `settings.txt` changes the port (edit it while mormiAmp is closed). An update is never installed without a click in the player.
+
+### The log
+
+mormiAmp writes down what it does: songs played, files on network shares (opening them, waiting for the server, connecting the share again and why that failed), sound output, changed settings, updates, requests from assistants and crashes. Every line has a severity: `debug`, `info`, `warning` or `error`. The `get_log` tool finds lines by time (the last minutes, a day, from / to), by run of the player (the latest or the one before), by severity (exactly, or from one up) and by text. It also works when the player is not running.
+
+The files are in the `logs` folder next to the settings (see the end of this page), one per day, and are deleted after 14 days. They stay on your computer; they contain file names and the addresses of refused clients, never tokens.
 
 ## Build
 

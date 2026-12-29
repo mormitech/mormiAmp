@@ -15,6 +15,7 @@ use winit::{
 };
 
 use crate::{
+    log,
     player::{Player, Status},
     App,
 };
@@ -111,7 +112,7 @@ impl Media {
                 volume: None,
             }),
             Err(e) => {
-                eprintln!("media controls: {e}");
+                log::warning(format!("The system's media controls are not available: {e}"));
                 None
             }
         }
