@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::{
-    config, control,
+    config, control, log,
     tokens::{self, Token},
     updater, App,
 };
@@ -112,7 +112,8 @@ fn answer(msg: &Value, scopes: u8, call: &mut dyn FnMut(&str, &Value) -> Result<
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "mormiamp", "title": "mormiAmp", "version": updater::VERSION},
                     "instructions": "Controls the mormiAmp music player. Tracks are numbered from 1 in playlist order, as in the playlist window; \
-                                     numbers change when the list changes. File paths are paths on the computer the player runs on.",
+                                     numbers change when the list changes. File paths are paths on the computer the player runs on. \
+                                     When asked what the player did, or why something does not play or work, look into get_log.",
                 }),
             )
         }
@@ -249,7 +250,16 @@ pub struct Server {
 
 impl Server {
     pub fn start(port: u16, tokens: Vec<Token>, remote: Remote) -> Result<Server, String> {
-        Server::serve(port, Access { tokens, is_local }, move |name, args| control::call(&remote, name, args))
+        Server::serve(port, Access { tokens, is_local }, move |name, args| {
+            let r = control::call(&remote, name, args);
+            let what: String = if args.as_object().is_some_and(|a| !a.is_empty()) { format!("{name} {args}") } else { name.into() }.chars().take(300).collect();
+            match &r {
+                Err(e) => log::warning(format!("MCP: {what} failed: {e}")),
+                Ok(_) if control::only_looks(name, args) => log::debug(format!("MCP: {what}")),
+                Ok(_) => log::info(format!("MCP: {what}")),
+            }
+            r
+        })
     }
 
     fn serve(port: u16, access: Access, call: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> Result<Server, String> {
@@ -313,6 +323,10 @@ fn connection(mut stream: TcpStream, local: bool, access: &Access, call: &dyn Fn
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let (status, body) = respond(&stream, local, access, call)?;
+    if status.starts_with("401") || status.starts_with("403") {
+        let from = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+        log::warning(format!("MCP: refused a request from {from} ({status})"));
+    }
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let allow = if status.starts_with("405") { "Allow: POST\r\n" } else { "" };
     write!(
@@ -434,7 +448,7 @@ fn call_app(name: &str, args: &Value) -> Result<Value, String> {
     let answer = match post(s.mcp_port, &body) {
         Some(a) => a?,
         None => {
-            if let Some(r) = control::without_app(name) {
+            if let Some(r) = control::without_app(name, args) {
                 return r;
             }
             if !s.mcp {
@@ -527,6 +541,8 @@ mod tests {
             ("remove_tracks", json!({"tracks": [1, "2"]})),
             ("set_equalizer", json!({"bands_db": {"61": 1}})),
             ("open_files", json!({"paths": []})),
+            ("get_log", json!({"min_severity": "fatal"})),
+            ("get_log", json!({"severities": ["error", "all"]})),
         ] {
             assert_eq!(call(tool, args.clone())["result"]["isError"], true, "{tool} {args}");
         }
@@ -592,6 +608,8 @@ mod tests {
         assert!(allowed(tokens::PLAYBACK, "play", json!({})));
         assert!(!allowed(tokens::PLAYBACK, "clear_playlist", json!({})));
         assert!(!allowed(tokens::ALL & !tokens::TAGS, "edit_track_tags", json!({})));
+        assert!(!allowed(tokens::ALL & !tokens::APP, "get_log", json!({})));
+        assert!(allowed(tokens::APP, "get_log", json!({"min_severity": "error"})));
         assert!(allowed(0, "check_for_updates", json!({})));
         assert!(!allowed(0, "check_for_updates", json!({"offer_install": true})));
         assert!(allowed(tokens::APP, "check_for_updates", json!({"offer_install": true})));

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{audio::Failure, disk};
+use crate::{audio::Failure, disk, log};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Share {
@@ -98,15 +98,21 @@ fn answers(url: &str, cancel: &AtomicBool) -> bool {
         return true;
     }
     let end = Instant::now() + Duration::from_secs(20);
+    log::info(format!("Checking whether the server {host} answers on port {port}"));
     while !cancel.load(Relaxed) && Instant::now() < end {
         let h = host.clone();
         let up = disk::within(Duration::from_secs(5), move || {
             (h.as_str(), port).to_socket_addrs().is_ok_and(|mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok()))
         });
         if up == Some(true) {
+            log::info(format!("The server {host} answers"));
             return true;
         }
+        log::debug(format!("The server {host} does not answer yet"));
         thread::sleep(Duration::from_secs(1));
+    }
+    if !cancel.load(Relaxed) {
+        log::warning(format!("The server {host} did not answer on port {port} for 20 s"));
     }
     false
 }
@@ -118,10 +124,17 @@ pub fn recover(path: &Path, share: Option<&Share>, cancel: &AtomicBool) -> Resul
     let mount = match sys::mounted(share) {
         Some(m) => m,
         None => {
+            let name = share.label();
+            log::info(format!("The network share {name} is not connected"));
             if answers(&share.url, cancel) {
-                sys::connect(&share.url, cancel);
+                log::info(format!("Connecting the network share {name}"));
+                if let Err(e) = sys::connect(&share.url, cancel) {
+                    log::warning(format!("Connecting the network share {name} failed: {e}"));
+                }
             }
-            sys::mounted(share).ok_or(Failure::Stalled)?
+            let m = sys::mounted(share).ok_or(Failure::Stalled)?;
+            log::info(format!("The network share {name} is connected at {}", m.display()));
+            m
         }
     };
     let now = path.strip_prefix(&share.mount).map(|p| mount.join(p)).unwrap_or_else(|_| path.into());
@@ -180,20 +193,27 @@ mod sys {
 
     /// Connects a share like the Finder's "Connect to Server". macOS takes the password from the keychain or
     /// asks for it. Runs as a separate program so it can be ended.
-    pub fn connect(url: &str, cancel: &AtomicBool) {
+    pub fn connect(url: &str, cancel: &AtomicBool) -> Result<(), String> {
         let script = ["-e", "on run argv", "-e", "mount volume (item 1 of argv)", "-e", "end run"];
-        let child = Command::new("/usr/bin/osascript").args(script).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        let Ok(mut child) = child else { return };
+        let child = Command::new("/usr/bin/osascript").args(script).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+        let mut child = child.map_err(|e| e.to_string())?;
         // the user may be typing a password
         let end = Instant::now() + Duration::from_secs(120);
         while matches!(child.try_wait(), Ok(None)) {
-            if cancel.load(Relaxed) || Instant::now() > end {
+            let cancelled = cancel.load(Relaxed);
+            if cancelled || Instant::now() > end {
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return if cancelled { Ok(()) } else { Err("not connected within 2 minutes".into()) };
             }
             thread::sleep(Duration::from_millis(50));
         }
+        let done = child.wait_with_output().map_err(|e| e.to_string())?;
+        if done.status.success() {
+            return Ok(());
+        }
+        // "34:56: execution error: ... (-1234)", and never the address: it has the user's name
+        Err(String::from_utf8_lossy(&done.stderr).trim().replace(url, "the share"))
     }
 }
 
@@ -213,7 +233,9 @@ mod sys {
         None
     }
 
-    pub fn connect(_: &str, _: &AtomicBool) {}
+    pub fn connect(_: &str, _: &AtomicBool) -> Result<(), String> {
+        Err("only macOS lets a program do this".into())
+    }
 }
 
 #[cfg(test)]

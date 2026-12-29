@@ -26,6 +26,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, SampleFormat, SizedSample,
 };
+use crate::log;
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{Decoder, DecoderOptions},
@@ -70,6 +71,8 @@ impl From<&io::Error> for Failure {
 /// What a decoder thread is doing with its file: since when the current operation runs, and the last error
 #[derive(Default)]
 struct Io {
+    /// for the log; empty when the file is not being played
+    name: String,
     since: Mutex<Option<Instant>>,
     error: Mutex<Option<Failure>>,
 }
@@ -81,6 +84,9 @@ impl Io {
         *self.since.lock().unwrap() = None;
         if let Err(e) = &r {
             if e.kind() != io::ErrorKind::Interrupted {
+                if !self.name.is_empty() {
+                    log::warning(format!("Reading {} failed: {e}", self.name));
+                }
                 *self.error.lock().unwrap() = Some(e.into());
             }
         }
@@ -192,7 +198,10 @@ impl Engine {
     pub fn new() -> Engine {
         let host = cpal::default_host();
         let device = host.default_output_device();
-        let config = device.as_ref().and_then(|d| d.default_output_config().ok());
+        if device.is_none() {
+            log::error("There is no audio output device: nothing will be heard");
+        }
+        let config = device.as_ref().and_then(|d| d.default_output_config().map_err(|e| log::error(format!("Audio output: {e}"))).ok());
         let rate = config.as_ref().map(|c| c.sample_rate().0).unwrap_or(44100);
 
         let shared = Arc::new(Shared {
@@ -218,10 +227,16 @@ impl Engine {
                     SampleFormat::I16 => build::<i16>(&d, &cfg, channels, s),
                     SampleFormat::U16 => build::<u16>(&d, &cfg, channels, s),
                     SampleFormat::I32 => build::<i32>(&d, &cfg, channels, s),
-                    _ => None,
+                    f => {
+                        log::error(format!("Audio output: the sample format {f} is not supported"));
+                        None
+                    }
                 };
                 if let Some(st) = &built {
-                    let _ = st.play();
+                    match st.play() {
+                        Ok(()) => log::info(format!("Audio output: {}, {rate} Hz, {channels} channels", d.name().unwrap_or_default())),
+                        Err(e) => log::error(format!("Audio output does not start: {e}")),
+                    }
                 }
                 built
             }
@@ -235,11 +250,12 @@ impl Engine {
         let gen = self.take_queue(start);
         self.shared.playing.store(true, Relaxed);
         if Arc::strong_count(&self.workers) > MAX_WORKERS {
+            log::error("Too many files are still waiting for a disk that does not answer");
             self.shared.queue.lock().unwrap().failure = Some(Failure::Stalled);
             return;
         }
         let (seek, rx) = channel();
-        let io = Arc::new(Io::default());
+        let io = Arc::new(Io { name: path.display().to_string(), ..Io::default() });
         *self.current.lock().unwrap() = Some(Worker { seek, io: io.clone() });
         let (sh, alive) = (self.shared.clone(), self.workers.clone());
         thread::spawn(move || {
@@ -492,9 +508,10 @@ where
                     }
                 }
             },
-            |e| eprintln!("audio error: {e}"),
+            |e| log::error(format!("Audio output: {e}")),
             None,
         )
+        .map_err(|e| log::error(format!("Audio output cannot be opened: {e}")))
         .ok()
 }
 
@@ -613,8 +630,14 @@ fn decoder_thread(sh: &Shared, gen: u64, path: &Path, start: f64, seeks: Receive
         }
     };
 
+    let since = Instant::now();
     let mut track = match open(path, &io) {
-        Ok(t) => t,
+        Ok(t) => {
+            let m = format!("Opened {} in {:.2} s ({} Hz, {} channels)", path.display(), since.elapsed().as_secs_f64(), t.rate, t.chans);
+            // slow enough to be noticed
+            if since.elapsed() > Duration::from_secs(2) { log::warning(m) } else { log::info(m) }
+            t
+        }
         Err(f) => return fail(f),
     };
     if start > 0.0 {

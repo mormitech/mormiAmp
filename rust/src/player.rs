@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     audio::{Engine, Failure},
-    disk,
+    disk, log,
     meta::{Loader, Meta},
     playlist::{expand, Playlist},
     share::{self, Share},
@@ -55,6 +55,10 @@ impl Drop for Recovery {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
+}
+
+fn clock(secs: f64) -> String {
+    format!("{}:{:02}", secs as i64 / 60, secs as i64 % 60)
 }
 
 pub struct Player {
@@ -142,11 +146,15 @@ impl Player {
             self.loader.request(f.clone());
         }
         self.list_changed = true;
+        log::info(format!("Added {} files to the playlist", files.len()));
         self.pl.add(files)
     }
 
     /// Empties the playlist, including what is still being added
     pub fn clear(&mut self) {
+        if !self.pl.entries.is_empty() {
+            log::info(format!("Emptied the playlist ({} tracks)", self.pl.entries.len()));
+        }
         self.pl.clear();
         self.history.clear();
         self.adding.clear();
@@ -162,8 +170,10 @@ impl Player {
         while i < self.adding.len() {
             match self.adding[i].files.try_recv() {
                 Ok(files) => {
-                    let play = self.adding.remove(i).play;
-                    if !files.is_empty() {
+                    let Adding { play, from, .. } = self.adding.remove(i);
+                    if files.is_empty() {
+                        log::warning(format!("No audio files found in {}", from.display()));
+                    } else {
                         let first = self.add_known(files);
                         if play {
                             self.play_index(first);
@@ -178,6 +188,7 @@ impl Player {
                     if !a.warned && a.since.elapsed() > Duration::from_secs(3) {
                         a.warned = true;
                         let m = format!("Waiting for {}...", disk::name_of(&a.from));
+                        log::warning(format!("{m} (looking for the files of {})", a.from.display()));
                         self.report(m);
                     }
                     i += 1;
@@ -223,6 +234,7 @@ impl Player {
         }
         self.pl.current = Some(i);
         self.info = e.meta.clone();
+        log::info(format!("Playing track {}: {} from {}{}", i + 1, e.title(), e.path.display(), self.origin(&e.path)));
         self.engine.load(e.path.clone(), 0.0);
         self.status = Status::Playing;
         // a freshly added entry may not have its tags yet
@@ -234,10 +246,14 @@ impl Player {
     pub fn play(&mut self) {
         match self.status {
             Status::Paused => {
+                log::info("Resumed");
                 self.engine.set_paused(false);
                 self.status = Status::Playing;
             }
-            Status::Playing => self.engine.seek(0.0),
+            Status::Playing => {
+                log::info("Started the track again");
+                self.engine.seek(0.0)
+            }
             Status::Stopped => {
                 let i = self.pl.current.or_else(|| self.pl.selected.iter().next().copied()).unwrap_or(0);
                 self.play_index(i);
@@ -248,10 +264,12 @@ impl Player {
     pub fn pause(&mut self) {
         match self.status {
             Status::Playing => {
+                log::info(format!("Paused at {}", clock(self.position())));
                 self.engine.set_paused(true);
                 self.status = Status::Paused;
             }
             Status::Paused => {
+                log::info("Resumed");
                 self.engine.set_paused(false);
                 self.status = Status::Playing;
             }
@@ -266,6 +284,9 @@ impl Player {
 
     /// Stops, but keeps the message that says why
     fn halt(&mut self) {
+        if self.status != Status::Stopped {
+            log::info(format!("Stopped at {}", clock(self.position())));
+        }
         self.recovery = None;
         self.engine.stop();
         self.status = Status::Stopped;
@@ -328,7 +349,20 @@ impl Player {
         self.share_of(path).map(Share::label).unwrap_or_else(|| disk::name_of(path))
     }
 
+    /// For the log: the network share or the disk a file is on, if it is not the computer's own
+    fn origin(&self, path: &Path) -> String {
+        let root = disk::root_of(path);
+        let network = root.to_string_lossy().starts_with(r"\\") || (root.starts_with("/run/user") && root.components().count() > 4);
+        match self.share_of(path) {
+            Some(s) => format!(" (network share {})", s.label()),
+            None if network => format!(" (network share {})", root.display()),
+            None if root.file_name().is_some() => format!(" (disk {})", disk::name_of(path)),
+            None => String::new(),
+        }
+    }
+
     fn learn(&mut self, s: Share) {
+        log::info(format!("{} is the network share {}", s.mount.display(), s.label()));
         self.shares.retain(|x| x.mount != s.mount);
         self.shares.push(s);
         // the saved playlist has it too
@@ -339,13 +373,28 @@ impl Player {
         let Some(path) = self.pl.current.and_then(|c| self.pl.entries.get(c)).map(|e| e.path.clone()) else {
             return self.halt();
         };
+        log::warning(format!(
+            "{} at {}: {}{}",
+            match f {
+                Failure::NotFound => "File not found",
+                Failure::Denied => "No permission to read the file",
+                Failure::Unsupported => "Not a playable audio file",
+                Failure::Read => "Read error",
+                Failure::Stalled => "The disk or server does not answer",
+            },
+            clock(self.position()),
+            path.display(),
+            self.origin(&path)
+        ));
         if self.recovered || !self.worth_waiting(&path, f) {
             return self.give_up(&path, f);
         }
         self.recovered = true;
         let share = self.share_of(&path).cloned();
         let what = if share.is_some() { "Reconnecting to" } else { "Waiting for" };
-        self.report(format!("{what} {}...", self.disk_name(&path)));
+        let m = format!("{what} {}...", self.disk_name(&path));
+        log::info(m.clone());
+        self.report(m);
         let (tx, result) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.recovery = Some(Recovery { result, cancel: cancel.clone() });
@@ -374,6 +423,7 @@ impl Player {
         match result {
             Ok(moved) => {
                 self.problem = None;
+                log::info(format!("{} is back, going on at {}", self.disk_name(&path), clock(self.engine.position())));
                 if let (Some(to), Some(s)) = (moved, self.share_of(&path).cloned()) {
                     self.pl.move_disk(&s.mount, &to);
                     path = path.strip_prefix(&s.mount).map(|p| to.join(p)).unwrap_or(path);
@@ -402,12 +452,14 @@ impl Player {
             e.failed = true;
             title = e.title();
         }
-        self.report(match f {
+        let m = match f {
             Failure::NotFound => format!("File not found: {title}"),
             Failure::Denied => format!("No permission to read {title}"),
             Failure::Unsupported => format!("Cannot play {title}"),
             Failure::Read | Failure::Stalled => format!("Cannot reach {}", self.disk_name(path)),
-        });
+        };
+        log::error(format!("{m} ({})", path.display()));
+        self.report(m);
         if matches!(f, Failure::Read | Failure::Stalled) {
             self.down.push(disk::root_of(path));
         }
@@ -446,7 +498,9 @@ impl Player {
     pub fn seek_frac(&mut self, frac: f32) {
         if let Some(d) = self.duration() {
             if self.status != Status::Stopped {
-                self.engine.seek(d * frac.clamp(0.0, 0.999) as f64);
+                let to = d * frac.clamp(0.0, 0.999) as f64;
+                log::debug(format!("Moved to {}", clock(to)));
+                self.engine.seek(to);
             }
         }
     }
@@ -469,7 +523,9 @@ impl Player {
     pub fn seek_secs(&mut self, secs: f64) {
         if let Some(d) = self.duration() {
             if self.status != Status::Stopped {
-                self.engine.seek(secs.clamp(0.0, (d - 0.5).max(0.0)));
+                let to = secs.clamp(0.0, (d - 0.5).max(0.0));
+                log::debug(format!("Moved to {}", clock(to)));
+                self.engine.seek(to);
             }
         }
     }
@@ -513,7 +569,10 @@ impl Player {
         if self.engine.take_finished() {
             match self.pick(1) {
                 Some(i) => self.start(i),
-                None => self.stop(),
+                None => {
+                    log::info("The end of the playlist");
+                    self.stop()
+                }
             }
             changed = true;
         }

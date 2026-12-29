@@ -3,7 +3,7 @@
 
 use std::{fs, path::PathBuf};
 
-use crate::vis;
+use crate::{log, vis};
 
 /// Position of a sub window relative to the main window, in logical pixels.
 #[derive(Clone, Copy, Debug)]
@@ -161,9 +161,22 @@ pub fn save_settings(s: &Settings, known: &Settings) {
     let Some(dir) = dir() else { return };
     let _ = fs::create_dir_all(&dir);
     let tmp = dir.join("settings.tmp");
-    if fs::write(&tmp, merge(&load_settings(), known, s)).is_ok() {
-        let _ = fs::rename(tmp, dir.join("settings.txt"));
+    match fs::write(&tmp, merge(&load_settings(), known, s)).and_then(|()| fs::rename(tmp, dir.join("settings.txt"))) {
+        Ok(()) => {
+            let changed = changes(known, s);
+            if !changed.is_empty() {
+                log::info(format!("Settings saved: {}", changed.join(", ")));
+            }
+        }
+        Err(e) => log::error(format!("Cannot save the settings: {e}")),
     }
+}
+
+/// For the log: "volume 0.500 -> 0.600". The current track is left out, it changes with every song.
+fn changes(known: &Settings, now: &Settings) -> Vec<String> {
+    let (known, now) = (format_settings(known), format_settings(now));
+    let changed = known.lines().zip(now.lines()).filter(|(k, n)| k != n && !n.starts_with("current "));
+    changed.map(|(k, n)| format!("{k} -> {}", n.split_once(' ').map_or("", |x| x.1))).collect()
 }
 
 fn merge(file: &Settings, known: &Settings, now: &Settings) -> String {
@@ -240,9 +253,9 @@ pub fn save(s: &Saved, known: &mut String) {
         return;
     }
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, &text).is_ok() {
-        let _ = fs::rename(tmp, path);
-        *known = text;
+    match fs::write(&tmp, &text).and_then(|()| fs::rename(tmp, path)) {
+        Ok(()) => *known = text,
+        Err(e) => log::error(format!("Cannot save the window layout: {e}")),
     }
 }
 
@@ -265,6 +278,7 @@ mod tests {
         let ours = Settings { volume: 0.3, ..start.clone() };
         let both = parse_settings(&merge(&theirs, &start, &ours));
         assert_eq!((both.pl_font, both.skin.as_deref(), both.volume), (14, Some("builtin:2"), 0.3));
+        assert_eq!(changes(&start, &ours), ["volume 0.780 -> 0.300"]);
         // changing something back counts as a change
         assert_eq!(parse_settings(&merge(&theirs, &theirs, &start)).pl_font, 8);
     }

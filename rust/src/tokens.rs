@@ -24,7 +24,7 @@ pub const SCOPES: [(u8, &str, &str); 4] = [
     (PLAYBACK, "playback", "Control playback and sound"),
     (PLAYLIST, "playlist", "Open files, change and save the playlist"),
     (TAGS, "tags", "Edit the tags in song files"),
-    (APP, "app", "Change windows and skins, quit"),
+    (APP, "app", "Change windows and skins, read the log, quit"),
 ];
 
 /// How long a new token can be valid, in days

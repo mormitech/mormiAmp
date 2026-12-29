@@ -14,6 +14,7 @@ mod disk;
 mod draw;
 mod font;
 mod geom;
+mod log;
 mod mcp;
 mod media;
 #[cfg(target_os = "macos")]
@@ -176,7 +177,12 @@ impl App {
         let skin_path = settings.skin.clone();
         let skin = match skin_path.as_deref().and_then(Self::skin_bytes) {
             Some(bytes) => Skin::load(Some(&bytes)),
-            None => Skin::load(None),
+            None => {
+                if let Some(p) = &skin_path {
+                    log::warning(format!("Cannot load the skin {p}, using the default one"));
+                }
+                Skin::load(None)
+            }
         };
         ui::set_pl_units(settings.pl_size.0, settings.pl_size.1);
         ui::set_main_shaded(settings.shaded);
@@ -323,8 +329,11 @@ impl App {
             // when only titles were read, a playlist another mormiAmp has saved meanwhile stays
             let songs = |s: &str| s.lines().filter(|l| !l.starts_with('#')).map(String::from).collect::<Vec<_>>();
             let ours = songs(&list) != songs(&self.known_list) || std::fs::read_to_string(&p).map_or(true, |f| f == self.known_list);
-            if ours && list != self.known_list && std::fs::write(&p, &list).is_ok() {
-                self.known_list = list;
+            if ours && list != self.known_list {
+                match std::fs::write(&p, &list) {
+                    Ok(()) => self.known_list = list,
+                    Err(e) => log::error(format!("Cannot save the playlist: {e}")),
+                }
             }
         }
         if !self.wins.is_empty() {
@@ -537,6 +546,9 @@ impl App {
     // --- actions ---
 
     fn set_visible(&mut self, i: usize, visible: bool) {
+        if self.wins[i].visible != visible {
+            log::debug(format!("{} the {:?} window", if visible { "Showed" } else { "Hid" }, self.wins[i].kind));
+        }
         self.wins[i].visible = visible;
         self.wins[i].window.set_visible(visible);
         self.st.eq_visible = self.wins[1].visible;
@@ -675,7 +687,7 @@ impl App {
                     self.skin = Skin::load(Some(&bytes));
                     self.skin_path = Some(id);
                 }
-                None => return,
+                None => return log::error(format!("Cannot load the skin {id}")),
             },
             None => {
                 self.skin = Skin::load(None);
@@ -883,6 +895,7 @@ impl App {
         if let Err(e) = tokens::save(&self.mcp_tokens) {
             // what the file has is what counts after a restart
             self.mcp_tokens = tokens::load();
+            log::error(format!("Could not save the tokens: {e}"));
             self.update_dialog(rfd::MessageLevel::Error, &format!("Could not save the tokens: {e}"), rfd::MessageButtons::Ok);
         }
         self.start_mcp();
@@ -953,7 +966,10 @@ impl App {
                 let f = rfd::FileDialog::new().set_title("Save playlist").add_filter("M3U playlist", &["m3u"]).set_file_name("playlist.m3u").save_file();
                 self.release_input();
                 if let Some(f) = f {
-                    let _ = playlist::save_m3u(&f, &self.player.pl.entries);
+                    match playlist::save_m3u(&f, &self.player.pl.entries) {
+                        Ok(()) => log::info(format!("Saved the playlist to {}", f.display())),
+                        Err(e) => log::error(format!("Cannot save the playlist to {}: {e}", f.display())),
+                    }
                 }
             }
             Act::LoadList => {
@@ -969,6 +985,7 @@ impl App {
 
     fn remove_selected(&mut self) {
         let removing_current = self.player.pl.current.map(|c| self.player.pl.selected.contains(&c)).unwrap_or(false);
+        log::info(format!("Removed {} tracks from the playlist", self.player.pl.selected.len()));
         self.player.pl.remove_selected();
         if removing_current {
             self.player.stop();
@@ -1040,7 +1057,7 @@ impl App {
         let window = match el.create_window(attrs) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("popup window failed: {e}");
+                log::error(format!("A menu window cannot be opened: {e}"));
                 return;
             }
         };
@@ -1395,6 +1412,12 @@ impl App {
         let Some(rx) = &self.update_rx else { return };
         let Ok(msg) = rx.try_recv() else { return };
         self.update_rx = None;
+        match &msg {
+            updater::Msg::UpToDate => log::info("Update check: this is the latest version"),
+            updater::Msg::Available(r) => log::info(format!("Update check: mormiAmp {} is available", r.version)),
+            updater::Msg::Downloaded(_) => log::info("The update is downloaded and its checksum is right"),
+            updater::Msg::Failed(e) => log::error(format!("Update failed: {e}")),
+        }
         use rfd::{MessageButtons as B, MessageLevel as L};
         match msg {
             updater::Msg::UpToDate => {
@@ -1421,10 +1444,12 @@ impl App {
                 self.update_pending = None;
                 match updater::install(&pkg) {
                     Ok(()) => {
+                        log::info("Installing the update, mormiAmp restarts");
                         self.persist();
                         el.exit();
                     }
                     Err(e) => {
+                        log::error(format!("Could not install the update: {e}"));
                         self.update_dialog(L::Error, &format!("Could not install the update: {e}"), B::Ok);
                     }
                 }
@@ -1455,6 +1480,7 @@ impl App {
     }
 
     fn tags_saved(&mut self, path: &std::path::Path, fresh: meta::Meta) {
+        log::info(format!("Saved the tags of {}", path.display()));
         self.player.pl.set_meta(path, &fresh);
         if self.player.pl.current.and_then(|c| self.player.pl.entries.get(c)).map(|e| e.path == path).unwrap_or(false) {
             self.player.info = Some(fresh);
@@ -1473,7 +1499,10 @@ impl App {
                 self.tags_saved(&path, fresh);
                 self.close_info();
             }
-            Err(e) => info.message = Some(format!("Could not save: {e}")),
+            Err(e) => {
+                log::error(format!("Cannot save the tags of {}: {e}", info.path.display()));
+                info.message = Some(format!("Could not save: {e}"))
+            }
         }
     }
 
@@ -1795,6 +1824,7 @@ impl ApplicationHandler for App {
         }
         let opened = platform::take_opened();
         if !opened.is_empty() {
+            log::info(format!("Opened by the system: {} files, the first is {}", opened.len(), opened[0].display()));
             // "Open with": these files replace the playlist and start playing
             self.player.clear();
             self.player.add(opened, true);
@@ -1870,6 +1900,7 @@ impl ApplicationHandler for App {
     /// Also when macOS ends the app (Cmd+Q, log out): then `run_app` does not return
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.persist();
+        log::closed();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -1890,7 +1921,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.redraw(index),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.wins[index].window.request_redraw(),
             WindowEvent::DroppedFile(p) => {
-                eprintln!("drop: window {index} file {}", p.display());
+                log::info(format!("Dropped on the player: {}", p.display()));
                 self.dropped.push((self.wins[index].kind, p))
             }
             WindowEvent::Focused(focused) => {
@@ -2352,6 +2383,7 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::stdio();
     }
+    log::start();
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     platform::install_open_handler();
