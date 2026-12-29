@@ -141,7 +141,8 @@ struct App {
     known_list: String,
     info_cursor: (f64, f64),
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
-    update_pending: Option<updater::Release>,
+    /// an installed update waits for this process to end, a moment after saying so
+    restart_at: Option<Instant>,
     on_top: bool,
     /// snap distance in logical pixels, 0 is off
     snap: i32,
@@ -251,7 +252,7 @@ impl App {
             known_list,
             info_cursor: (0.0, 0.0),
             update_rx: None,
-            update_pending: None,
+            restart_at: None,
             on_top: settings.on_top,
             snap: settings.snap,
             scroll_title: settings.scroll_title,
@@ -867,9 +868,10 @@ impl App {
                 self.release_input();
             }
             Cmd::CheckUpdates => {
-                if self.update_rx.is_none() {
+                if self.update_rx.is_none() && self.restart_at.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
                     updater::check(tx);
+                    self.set_notice(Some("Checking for updates..."));
                     self.update_rx = Some(rx);
                 }
             }
@@ -1407,15 +1409,34 @@ impl App {
         matches!(r, rfd::MessageDialogResult::Yes | rfd::MessageDialogResult::Ok)
     }
 
+    /// Says how an update goes, in the player's title and in the window's (taskbar, window list)
+    fn set_notice(&mut self, text: Option<&str>) {
+        self.player.notice = text.map(String::from);
+        self.wins[0].window.set_title(&text.map_or("mormiAmp".into(), |t| format!("mormiAmp - {t}")));
+        self.redraw_all();
+    }
+
     /// Handles answers of the background update check / download (user-initiated only).
     fn poll_updates(&mut self, el: &ActiveEventLoop) {
-        let Some(rx) = &self.update_rx else { return };
-        let Ok(msg) = rx.try_recv() else { return };
+        if self.restart_at.is_some_and(|t| Instant::now() >= t) {
+            self.restart_at = None;
+            self.persist();
+            return el.exit();
+        }
+        let msg = loop {
+            match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(updater::Msg::Progress(text))) => self.set_notice(Some(&text)),
+                Some(Ok(msg)) => break msg,
+                _ => return,
+            }
+        };
         self.update_rx = None;
+        self.set_notice(None);
         match &msg {
             updater::Msg::UpToDate => log::info("Update check: this is the latest version"),
             updater::Msg::Available(r) => log::info(format!("Update check: mormiAmp {} is available", r.version)),
-            updater::Msg::Downloaded(_) => log::info("The update is downloaded and its checksum is right"),
+            updater::Msg::Installed => log::info("The update is ready, mormiAmp restarts"),
+            updater::Msg::Progress(_) => {}
             updater::Msg::Failed(e) => log::error(format!("Update failed: {e}")),
         }
         use rfd::{MessageButtons as B, MessageLevel as L};
@@ -1432,28 +1453,18 @@ impl App {
                 if rel.asset.is_some() && rel.sums_url.is_some() && updater::can_install() {
                     if self.update_dialog(L::Info, &format!("{head}Download and install it now? The app restarts."), B::YesNo) {
                         let (tx, rx) = std::sync::mpsc::channel();
-                        updater::download(&rel, tx);
+                        updater::update(&rel, tx);
                         self.update_rx = Some(rx);
-                        self.update_pending = Some(rel);
                     }
                 } else if self.update_dialog(L::Info, &format!("{head}Open the release page to download it?"), B::YesNo) {
                     updater::open_page(&rel.page);
                 }
             }
-            updater::Msg::Downloaded(pkg) => {
-                self.update_pending = None;
-                match updater::install(&pkg) {
-                    Ok(()) => {
-                        log::info("Installing the update, mormiAmp restarts");
-                        self.persist();
-                        el.exit();
-                    }
-                    Err(e) => {
-                        log::error(format!("Could not install the update: {e}"));
-                        self.update_dialog(L::Error, &format!("Could not install the update: {e}"), B::Ok);
-                    }
-                }
+            updater::Msg::Installed => {
+                self.set_notice(Some("Restarting..."));
+                self.restart_at = Some(Instant::now() + Duration::from_millis(800));
             }
+            updater::Msg::Progress(_) => {}
         }
         self.release_input();
         self.redraw_all();
@@ -2383,7 +2394,19 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
         return mcp::stdio();
     }
+    match std::env::args_os().nth(1).as_ref().and_then(|a| a.to_str()) {
+        Some("--version") => return println!("mormiAmp {}", updater::VERSION),
+        Some("--update-test") => match updater::update_test() {
+            Ok(v) => return println!("installing {v}"),
+            Err(e) => {
+                println!("{e}");
+                std::process::exit(1);
+            }
+        },
+        _ => {}
+    }
     log::start();
+    updater::report_last();
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     platform::install_open_handler();

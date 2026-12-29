@@ -85,6 +85,8 @@ pub struct Player {
     /// songs that failed since the last one that played
     failures: usize,
     problem: Option<(String, Instant)>,
+    /// shown instead of the title: how an update of the app goes
+    pub notice: Option<String>,
     adding: Vec<Adding>,
     looking: Option<Receiver<Vec<PathBuf>>>,
     missing: Option<Vec<PathBuf>>,
@@ -115,6 +117,7 @@ impl Player {
             down: Vec::new(),
             failures: 0,
             problem: None,
+            notice: None,
             adding: Vec::new(),
             looking: None,
             missing: None,
@@ -592,6 +595,9 @@ impl Player {
 
     /// The title shown in the marquee
     pub fn display_title(&self) -> String {
+        if let Some(n) = &self.notice {
+            return n.clone();
+        }
         if let Some(m) = self.message() {
             return m.to_string();
         }

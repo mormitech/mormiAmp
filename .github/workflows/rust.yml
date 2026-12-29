@@ -71,6 +71,25 @@ jobs:
         run: |
           cp packaging/linux/* target/release/
           tar -czf mormiAmp-${{ matrix.name }}.tar.gz -C target/release mormiamp mormiamp.desktop mormiamp.png install.sh
+      # "Check for updates" for real: a copy of the program turns itself into the newest release. It depends on
+      # GitHub's answer, so a failure shows up but does not stop a build.
+      - name: Update check (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y xvfb libxkbcommon-x11-0
+          xvfb-run -a packaging/update-test.sh target/release/mormiamp
+      - name: Update check (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: packaging/update-test.sh target/release/mormiamp.exe
+      - name: Update helper log (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: cat "$TEMP"/mormiamp-update*.log || true
       - uses: actions/upload-artifact@v4
         with:
           name: mormiAmp-${{ matrix.name }}
