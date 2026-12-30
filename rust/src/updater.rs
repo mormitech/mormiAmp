@@ -14,6 +14,8 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::log;
+
 const REPO: &str = "mormitech/mormiAmp";
 const TAG_PREFIX: &str = "v";
 pub const PAGE: &str = "https://github.com/mormitech/mormiAmp/releases";
@@ -30,9 +32,12 @@ pub struct Release {
 }
 
 pub enum Msg {
+    /// a step of the update, shown instead of the song's title
+    Progress(String),
     UpToDate,
     Available(Release),
-    Downloaded(PathBuf),
+    /// the helper waits for this process to end
+    Installed,
     Failed(String),
 }
 
@@ -151,7 +156,8 @@ pub fn check(tx: Sender<Msg>) {
     });
 }
 
-fn download_verified(asset: &(String, String, u64), sums_url: &str) -> Result<PathBuf, String> {
+/// `progress` gets the bytes so far
+fn download_verified(asset: &(String, String, u64), sums_url: &str, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, String> {
     let mut sums = String::new();
     get(sums_url)?.read_to_string(&mut sums).map_err(|e| e.to_string())?;
     let expected = sums
@@ -170,6 +176,7 @@ fn download_verified(asset: &(String, String, u64), sums_url: &str) -> Result<Pa
     let mut rd = get(&asset.1)?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0;
     loop {
         let n = rd.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -177,6 +184,8 @@ fn download_verified(asset: &(String, String, u64), sums_url: &str) -> Result<Pa
         }
         hash.update(&buf[..n]);
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        done += n as u64;
+        progress(done);
     }
     drop(out);
     let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -187,17 +196,52 @@ fn download_verified(asset: &(String, String, u64), sums_url: &str) -> Result<Pa
     Ok(dest)
 }
 
-pub fn download(release: &Release, tx: Sender<Msg>) {
+/// Downloads the package and installs it
+pub fn update(release: &Release, tx: Sender<Msg>) {
     let (Some(asset), Some(sums)) = (release.asset.clone(), release.sums_url.clone()) else {
         let _ = tx.send(Msg::Failed("No package for this platform".into()));
         return;
     };
     std::thread::spawn(move || {
-        let _ = tx.send(match download_verified(&asset, &sums) {
-            Ok(p) => Msg::Downloaded(p),
+        let mut last = progress_text(0, asset.2);
+        let _ = tx.send(Msg::Progress(last.clone()));
+        let pkg = download_verified(&asset, &sums, &mut |done| {
+            let text = progress_text(done, asset.2);
+            if text != last {
+                last = text.clone();
+                let _ = tx.send(Msg::Progress(text));
+            }
+        });
+        let done = pkg.and_then(|p| {
+            log::info("The update is downloaded and its checksum is right");
+            let _ = tx.send(Msg::Progress("Installing the update...".into()));
+            install(&p)
+        });
+        let _ = tx.send(match done {
+            Ok(()) => Msg::Installed,
             Err(e) => Msg::Failed(e),
         });
     });
+}
+
+fn progress_text(done: u64, total: u64) -> String {
+    match (done * 100).checked_div(total) {
+        Some(p) => format!("Downloading update: {}%", p.min(100)),
+        None => format!("Downloading update: {} MB", done >> 20),
+    }
+}
+
+/// `--update-test`: downloads the newest release and installs it over this copy, without a window.
+/// `packaging/update-test.sh` uses it.
+pub fn update_test() -> Result<String, String> {
+    let r = latest()?.ok_or("No release found")?;
+    let (Some(asset), Some(sums)) = (r.asset, r.sums_url) else {
+        return Err(format!("Release {} has no package or checksum file for this system", r.version));
+    };
+    install(&download_verified(&asset, &sums, &mut |_| {})?)?;
+    // the helper has to wait for this process, as for a real player
+    std::thread::sleep(Duration::from_secs(3));
+    Ok(r.version)
 }
 
 fn sh_quote(s: &str) -> String {
@@ -207,6 +251,8 @@ fn sh_quote(s: &str) -> String {
 /// Where the running app lives and whether we may replace it.
 fn target() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // started through a link, the app is where the link points
+    let exe = plain_path(fs::canonicalize(&exe).unwrap_or(exe));
     let root = if cfg!(target_os = "macos") {
         // .../mormiAmp.app/Contents/MacOS/mormiamp
         let app = exe.ancestors().nth(3).ok_or("Unexpected app location")?.to_path_buf();
@@ -278,41 +324,91 @@ pub fn install(pkg: &Path) -> Result<(), String> {
         let mut f = z.by_name("mormiamp.exe").map_err(|_| "The downloaded archive does not contain the app".to_string())?;
         let new = stage.join("mormiamp.exe");
         std::io::copy(&mut f, &mut fs::File::create(&new).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let cmd = stage.join("update.cmd");
-        fs::write(&cmd, windows_script(pid, &cur, &new.display().to_string())).map_err(|e| e.to_string())?;
-        spawn_detached(Command::new("cmd.exe").arg("/c").arg(&cmd))
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32");
+        let script = std::env::temp_dir().join(format!("mormiamp-update-{pid}.cmd"));
+        fs::write(&script, WINDOWS_SCRIPT.replace('\n', "\r\n")).map_err(|e| e.to_string())?;
+        spawn_detached(
+            Command::new(system.join("cmd.exe"))
+                .arg("/c")
+                .arg(&script)
+                .env("MA_PID", pid.to_string())
+                .env("MA_CUR", &current)
+                .env("MA_NEW", &new)
+                .env("MA_STAGE", &stage)
+                .env("MA_LOG", helper_log())
+                .env("MA_SYS", &system),
+        )
     }
 }
 
-/// Batch file that waits for `pid`, puts `new` in place of `cur` and starts the app again.
+/// Batch file that waits for the old process, puts the new exe in place of the current one and starts it.
 /// The old exe is deleted only after the copy worked; otherwise it is moved back.
-/// Waits with `ping`, because `timeout` refuses to run without a console input.
-fn windows_script(pid: u32, cur: &str, new: &str) -> String {
-    format!(
-        r#"@echo off
-set tries=0
+///
+/// The paths come in environment variables: `cmd` reads the file in the console's old code page, so a
+/// path with an accented letter written into it would name another folder. The system's tools are called
+/// by their full path, because another `find` (Git's) may come first in PATH. The pause is `ping`, because
+/// `timeout` refuses to run without a console input.
+const WINDOWS_SCRIPT: &str = r#"@echo off
+echo %date% %time% waiting for process %MA_PID% to end > "%MA_LOG%"
+set n=0
 :wait
-tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul || goto swap
-ping -n 2 127.0.0.1 >nul
+"%MA_SYS%\tasklist.exe" /FI "PID eq %MA_PID%" /NH 2>nul | "%MA_SYS%\find.exe" "%MA_PID%" >nul || goto swap
+set /a n+=1
+if %n% geq 120 goto swap
+"%MA_SYS%\PING.EXE" -n 2 127.0.0.1 >nul
 goto wait
 :swap
-move /y "{cur}" "{cur}.old" >nul 2>nul && goto copy
-set /a tries+=1
-if %tries% geq 10 goto start
-ping -n 2 127.0.0.1 >nul
-goto swap
+echo %date% %time% replacing "%MA_CUR%" after %n% waits >> "%MA_LOG%"
+set t=0
+:again
+move /y "%MA_CUR%" "%MA_CUR%.old" >> "%MA_LOG%" 2>&1 && goto copy
+set /a t+=1
+if %t% geq 15 goto failed
+"%MA_SYS%\PING.EXE" -n 2 127.0.0.1 >nul
+goto again
 :copy
-copy /y "{new}" "{cur}" >nul 2>nul || goto rollback
-del "{cur}.old" >nul 2>nul
+copy /y "%MA_NEW%" "%MA_CUR%" >> "%MA_LOG%" 2>&1 || goto rollback
+del "%MA_CUR%.old" >nul 2>nul
+echo %date% %time% updated, %t% retries >> "%MA_LOG%"
 goto start
 :rollback
-del "{cur}" >nul 2>nul
-move /y "{cur}.old" "{cur}" >nul 2>nul
+del "%MA_CUR%" >nul 2>nul
+move /y "%MA_CUR%.old" "%MA_CUR%" >> "%MA_LOG%" 2>&1
+:failed
+echo %date% %time% FAILED, the old version stays >> "%MA_LOG%"
 :start
-start "" "{cur}"
-"#
-    )
-    .replace('\n', "\r\n")
+rmdir /s /q "%MA_STAGE%" >nul 2>nul
+start "" "%MA_CUR%"
+(goto) 2>nul & del "%~f0"
+"#;
+
+fn helper_log() -> PathBuf {
+    std::env::temp_dir().join("mormiamp-update.log")
+}
+
+/// Puts what the helper of the last update wrote into the log, once
+pub fn report_last() {
+    let path = helper_log();
+    let Ok(text) = fs::read(&path) else { return };
+    let text = String::from_utf8_lossy(&text);
+    let failed = text.contains("FAILED");
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let m = format!("Update helper: {}", l.trim());
+        if failed { log::error(m) } else { log::info(m) }
+    }
+    let _ = fs::rename(&path, path.with_extension("last.log"));
+}
+
+/// Windows' canonical paths start with \\?\ (\\?\C:\..., \\?\UNC\server\...), which its command line tools refuse
+fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
 }
 
 fn run_helper(script: &str) -> Result<(), String> {
@@ -327,7 +423,9 @@ pub fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000 | 0x00000008); // no window, detached
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: one hidden console for all the helper starts. With
+        // DETACHED_PROCESS tasklist, find and ping each opened a window of their own, and the wait ended at once.
+        cmd.creation_flags(0x08000000 | 0x00000200);
     }
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
@@ -337,7 +435,7 @@ pub fn open_page(url: &str) {
     let _ = if cfg!(target_os = "macos") {
         Command::new("open").arg(url).spawn()
     } else if cfg!(windows) {
-        Command::new("cmd").args(["/c", "start", "", url]).spawn()
+        return drop(spawn_detached(Command::new("cmd").args(["/c", "start", "", url])));
     } else {
         Command::new("xdg-open").arg(url).spawn()
     };
@@ -356,15 +454,32 @@ mod tests {
     }
     #[test]
     fn windows_script_rolls_back() {
-        let s = windows_script(42, r"C:\a b\app.exe", r"C:\a b\stage\app.exe");
-        assert!(!s.replace("\r\n", "").contains('\n'));
-        let at = |l: &str| s.lines().position(|x| x == l).unwrap_or_else(|| panic!("missing line: {l}"));
-        let copy = at(r#"copy /y "C:\a b\stage\app.exe" "C:\a b\app.exe" >nul 2>nul || goto rollback"#);
-        let del_old = at(r#"del "C:\a b\app.exe.old" >nul 2>nul"#);
+        let s = WINDOWS_SCRIPT;
+        // no paths and nothing else that depends on the code page
+        assert!(s.is_ascii() && !s.contains('\r'));
+        let at = |l: &str| s.lines().position(|x| x.starts_with(l)).unwrap_or_else(|| panic!("missing line: {l}"));
+        let copy = at(r#"copy /y "%MA_NEW%" "%MA_CUR%""#);
+        let del_old = at(r#"del "%MA_CUR%.old""#);
         let rollback = at(":rollback");
-        let restore = at(r#"move /y "C:\a b\app.exe.old" "C:\a b\app.exe" >nul 2>nul"#);
-        assert!(copy < del_old && del_old < rollback && rollback < restore && restore < at(":start"));
+        let restore = at(r#"move /y "%MA_CUR%.old" "%MA_CUR%""#);
+        assert!(copy < del_old && del_old < rollback && rollback < restore && restore < at(":failed") && at(":failed") < at(":start"));
         assert_eq!(s.lines().nth(rollback - 1), Some("goto start"));
+        for l in s.lines() {
+            if let Some(to) = l.split("goto ").nth(1) {
+                at(&format!(":{to}"));
+            }
+        }
+    }
+    #[test]
+    fn plain_paths() {
+        assert_eq!(plain_path(r"\\?\C:\Users\me\a.exe".into()), PathBuf::from(r"C:\Users\me\a.exe"));
+        assert_eq!(plain_path(r"\\?\UNC\srv\share\a.exe".into()), PathBuf::from(r"\\srv\share\a.exe"));
+        assert_eq!(plain_path("/Applications/mormiAmp.app".into()), PathBuf::from("/Applications/mormiAmp.app"));
+    }
+    #[test]
+    fn progress() {
+        assert_eq!(progress_text(21, 50), "Downloading update: 42%");
+        assert_eq!(progress_text(3 << 20, 0), "Downloading update: 3 MB");
     }
     #[test]
     fn hosts() {
