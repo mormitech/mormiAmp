@@ -1,13 +1,13 @@
 //! "Check for updates", started only by the user (the app never contacts GitHub on its own).
 //! Looks for the newest `v*` release of the repository, downloads the package for this
-//! platform, verifies it against SHA256SUMS.txt and swaps the app with a small helper script.
+//! platform, verifies it against SHA256SUMS.txt and swaps the app: with a small helper script, on Windows by itself.
 
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc::Sender,
+    sync::{mpsc::Sender, Mutex},
     time::Duration,
 };
 
@@ -36,7 +36,7 @@ pub enum Msg {
     Progress(String),
     UpToDate,
     Available(Release),
-    /// the helper waits for this process to end
+    /// the new version starts when this process ends
     Installed,
     Failed(String),
 }
@@ -239,7 +239,7 @@ pub fn update_test() -> Result<String, String> {
         return Err(format!("Release {} has no package or checksum file for this system", r.version));
     };
     install(&download_verified(&asset, &sums, &mut |_| {})?)?;
-    // the helper has to wait for this process, as for a real player
+    // whatever comes next has to wait for this process, as for a real player
     std::thread::sleep(Duration::from_secs(3));
     Ok(r.version)
 }
@@ -275,7 +275,8 @@ pub fn can_install() -> bool {
     asset_name().is_some() && target().is_ok()
 }
 
-/// Swaps the app for the downloaded package with a detached helper; the caller must exit right after.
+/// Swaps the app for the downloaded package; the caller must exit right after. On macOS and Linux a detached
+/// helper does it once this process is gone, on Windows it is done here and `restart` starts the new version.
 pub fn install(pkg: &Path) -> Result<(), String> {
     let current = target()?;
     let parent = current.parent().ok_or("Unexpected app location")?;
@@ -319,74 +320,87 @@ pub fn install(pkg: &Path) -> Result<(), String> {
             c = sh_quote(&cur), n = sh_quote(&new.display().to_string()), s = sh_quote(&stg)
         ))
     } else {
-        // Windows: unpack mormiamp.exe from the zip, then swap once this process is gone
-        let mut z = zip::ZipArchive::new(fs::File::open(pkg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let mut f = z.by_name("mormiamp.exe").map_err(|_| "The downloaded archive does not contain the app".to_string())?;
-        let new = stage.join("mormiamp.exe");
-        std::io::copy(&mut f, &mut fs::File::create(&new).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32");
-        let script = std::env::temp_dir().join(format!("mormiamp-update-{pid}.cmd"));
-        fs::write(&script, WINDOWS_SCRIPT.replace('\n', "\r\n")).map_err(|e| e.to_string())?;
-        spawn_detached(
-            Command::new(system.join("cmd.exe"))
-                .arg("/c")
-                .arg(&script)
-                .env("MA_PID", pid.to_string())
-                .env("MA_CUR", &current)
-                .env("MA_NEW", &new)
-                .env("MA_STAGE", &stage)
-                .env("MA_LOG", helper_log())
-                .env("MA_SYS", &system),
-        )
+        let done = unpack_exe(pkg, &stage.join("mormiamp.exe")).and_then(|new| swap(&current, &new));
+        let _ = fs::remove_dir_all(&stage);
+        done?;
+        *RESTART.lock().unwrap() = Some(current);
+        Ok(())
     }
 }
 
-/// Batch file that waits for the old process, puts the new exe in place of the current one and starts it.
-/// The old exe is deleted only after the copy worked; otherwise it is moved back.
-///
-/// The paths come in environment variables: `cmd` reads the file in the console's old code page, so a
-/// path with an accented letter written into it would name another folder. The system's tools are called
-/// by their full path, because another `find` (Git's) may come first in PATH. The pause is `ping`, because
-/// `timeout` refuses to run without a console input.
-const WINDOWS_SCRIPT: &str = r#"@echo off
-echo %date% %time% waiting for process %MA_PID% to end > "%MA_LOG%"
-set n=0
-:wait
-"%MA_SYS%\tasklist.exe" /FI "PID eq %MA_PID%" /NH 2>nul | "%MA_SYS%\find.exe" "%MA_PID%" >nul || goto swap
-set /a n+=1
-if %n% geq 120 goto swap
-"%MA_SYS%\PING.EXE" -n 2 127.0.0.1 >nul
-goto wait
-:swap
-echo %date% %time% replacing "%MA_CUR%" after %n% waits >> "%MA_LOG%"
-set t=0
-:again
-move /y "%MA_CUR%" "%MA_CUR%.old" >> "%MA_LOG%" 2>&1 && goto copy
-set /a t+=1
-if %t% geq 15 goto failed
-"%MA_SYS%\PING.EXE" -n 2 127.0.0.1 >nul
-goto again
-:copy
-copy /y "%MA_NEW%" "%MA_CUR%" >> "%MA_LOG%" 2>&1 || goto rollback
-del "%MA_CUR%.old" >nul 2>nul
-echo %date% %time% updated, %t% retries >> "%MA_LOG%"
-goto start
-:rollback
-del "%MA_CUR%" >nul 2>nul
-move /y "%MA_CUR%.old" "%MA_CUR%" >> "%MA_LOG%" 2>&1
-:failed
-echo %date% %time% FAILED, the old version stays >> "%MA_LOG%"
-:start
-rmdir /s /q "%MA_STAGE%" >nul 2>nul
-start "" "%MA_CUR%"
-(goto) 2>nul & del "%~f0"
-"#;
+fn unpack_exe(pkg: &Path, to: &Path) -> Result<PathBuf, String> {
+    let mut z = zip::ZipArchive::new(fs::File::open(pkg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut f = z.by_name("mormiamp.exe").map_err(|_| "The downloaded archive does not contain the app".to_string())?;
+    std::io::copy(&mut f, &mut fs::File::create(to).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(to.to_path_buf())
+}
+
+/// The updated exe, to be started when this process ends (Windows)
+static RESTART: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Tells the new version that the old one is just ending
+const AFTER_UPDATE: &str = "MORMIAMP_AFTER_UPDATE";
+
+fn old_exe(exe: &Path) -> PathBuf {
+    let mut p = exe.as_os_str().to_owned();
+    p.push(".old");
+    p.into()
+}
+
+/// Puts `new` in place of `cur`, which may be running: Windows does not let a running exe be deleted or written,
+/// but it can be renamed. So no script has to wait for the end of this process, and no console is involved.
+/// If the new one cannot be put there, the old one is moved back.
+fn swap(cur: &Path, new: &Path) -> Result<(), String> {
+    let old = old_exe(cur);
+    patiently(|| fs::rename(cur, &old)).map_err(|e| format!("Could not move the old version away: {e}"))?;
+    patiently(|| fs::rename(new, cur)).map_err(|e| match patiently(|| fs::rename(&old, cur)) {
+        Ok(()) => format!("Could not put the new version in place: {e}"),
+        Err(b) => format!("Could not put the new version in place: {e}. The old one is now {}: {b}", old.display()),
+    })
+}
+
+/// A virus scanner may hold a new file for a moment
+fn patiently(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut left = 25;
+    loop {
+        match f() {
+            Err(e) if left > 0 && e.kind() != std::io::ErrorKind::NotFound => left -= 1,
+            r => return r,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Starts the version `install` has put in place, if it has. The last thing this process does.
+pub fn restart() {
+    if let Some(exe) = RESTART.lock().unwrap().take() {
+        if let Err(e) = spawn_detached(Command::new(&exe).env(AFTER_UPDATE, "1")) {
+            log::error(format!("Could not start the new version: {e}"));
+        }
+    }
+}
+
+/// Deletes the exe the last update has replaced (Windows). Right after the update it waits for the old version
+/// to end, which still has the MCP port and the settings: its exe can be deleted only then.
+pub fn clean_up() {
+    let after_update = std::env::var_os(AFTER_UPDATE).is_some();
+    std::env::remove_var(AFTER_UPDATE);
+    let Some(old) = std::env::current_exe().ok().filter(|_| cfg!(windows)).map(|e| old_exe(&e)) else { return };
+    let tries = if after_update { 100 } else { 1 };
+    for _ in 0..tries {
+        if !old.exists() || fs::remove_file(&old).is_ok() {
+            return;
+        }
+        if after_update {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
 
 fn helper_log() -> PathBuf {
     std::env::temp_dir().join("mormiamp-update.log")
 }
 
-/// Puts what the helper of the last update wrote into the log, once
+/// Puts what the helper script of an update from 0.13.1 (Windows) wrote into the log, once
 pub fn report_last() {
     let path = helper_log();
     let Ok(text) = fs::read(&path) else { return };
@@ -423,8 +437,7 @@ pub fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: one hidden console for all the helper starts. With
-        // DETACHED_PROCESS tasklist, find and ping each opened a window of their own, and the wait ended at once.
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         cmd.creation_flags(0x08000000 | 0x00000200);
     }
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
@@ -435,7 +448,7 @@ pub fn open_page(url: &str) {
     let _ = if cfg!(target_os = "macos") {
         Command::new("open").arg(url).spawn()
     } else if cfg!(windows) {
-        return drop(spawn_detached(Command::new("cmd").args(["/c", "start", "", url])));
+        return drop(spawn_detached(Command::new("rundll32").args(["url.dll,FileProtocolHandler", url])));
     } else {
         Command::new("xdg-open").arg(url).spawn()
     };
@@ -453,22 +466,20 @@ mod tests {
         assert!(newer("0.10.0", "0.9.0"));
     }
     #[test]
-    fn windows_script_rolls_back() {
-        let s = WINDOWS_SCRIPT;
-        // no paths and nothing else that depends on the code page
-        assert!(s.is_ascii() && !s.contains('\r'));
-        let at = |l: &str| s.lines().position(|x| x.starts_with(l)).unwrap_or_else(|| panic!("missing line: {l}"));
-        let copy = at(r#"copy /y "%MA_NEW%" "%MA_CUR%""#);
-        let del_old = at(r#"del "%MA_CUR%.old""#);
-        let rollback = at(":rollback");
-        let restore = at(r#"move /y "%MA_CUR%.old" "%MA_CUR%""#);
-        assert!(copy < del_old && del_old < rollback && rollback < restore && restore < at(":failed") && at(":failed") < at(":start"));
-        assert_eq!(s.lines().nth(rollback - 1), Some("goto start"));
-        for l in s.lines() {
-            if let Some(to) = l.split("goto ").nth(1) {
-                at(&format!(":{to}"));
-            }
-        }
+    fn swaps_or_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("mormiamp-swap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (cur, new) = (dir.join("a & \u{e1}.exe"), dir.join("new.exe"));
+        fs::write(&cur, "1").unwrap();
+        fs::write(&new, "2").unwrap();
+        swap(&cur, &new).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"2");
+        assert_eq!(fs::read(old_exe(&cur)).unwrap(), b"1");
+        // there is no new one any more: the current one comes back
+        assert!(swap(&cur, &new).is_err());
+        assert_eq!(fs::read(&cur).unwrap(), b"2");
+        assert!(!old_exe(&cur).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn plain_paths() {
