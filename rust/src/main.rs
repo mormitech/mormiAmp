@@ -2452,7 +2452,10 @@ fn main() {
     match std::env::args_os().nth(1).as_ref().and_then(|a| a.to_str()) {
         Some("--version") => return println!("mormiAmp {}", updater::VERSION),
         Some("--update-test") => match updater::update_test() {
-            Ok(v) => return println!("installing {v}"),
+            Ok(v) => {
+                println!("installing {v}");
+                return updater::restart();
+            }
             Err(e) => {
                 println!("{e}");
                 std::process::exit(1);
@@ -2460,6 +2463,7 @@ fn main() {
         },
         _ => {}
     }
+    updater::clean_up();
     log::start();
     updater::report_last();
     let event_loop = EventLoop::new().expect("event loop");
@@ -2467,4 +2471,6 @@ fn main() {
     platform::install_open_handler();
     let mut app = App::new(event_loop.create_proxy());
     event_loop.run_app(&mut app).expect("run");
+    // the settings are saved by now
+    updater::restart();
 }
