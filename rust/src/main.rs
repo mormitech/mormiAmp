@@ -143,6 +143,10 @@ struct App {
     update_rx: Option<std::sync::mpsc::Receiver<updater::Msg>>,
     /// an installed update waits for this process to end, a moment after saying so
     restart_at: Option<Instant>,
+    /// an answer about an update, told a moment after the title was drawn without the notice
+    update_msg: Option<(updater::Msg, Instant)>,
+    /// a system dialog is open; there is only one at a time
+    asking: bool,
     on_top: bool,
     /// snap distance in logical pixels, 0 is off
     snap: i32,
@@ -253,6 +257,8 @@ impl App {
             info_cursor: (0.0, 0.0),
             update_rx: None,
             restart_at: None,
+            update_msg: None,
+            asking: false,
             on_top: settings.on_top,
             snap: settings.snap,
             scroll_title: settings.scroll_title,
@@ -639,13 +645,52 @@ impl App {
         self.dirty = true;
     }
 
-    fn pick_files(&self) -> Vec<PathBuf> {
-        rfd::FileDialog::new()
-            .set_title("Open audio files")
-            .add_filter("Audio", meta::AUDIO_EXT)
-            .add_filter("Playlists", &["m3u", "m3u8"])
-            .pick_files()
-            .unwrap_or_default()
+    /// Shows a system dialog with `show`, and goes on with `then` when it is answered.
+    ///
+    /// A dialog must not run inside the event loop on Windows: winit cannot draw meanwhile and asks for a new
+    /// WM_PAINT for every one it gets, so a window with something to draw keeps the thread busy for good and the
+    /// dialog itself never appears. macOS wants its dialogs on this thread, and draws without that problem.
+    fn ask<T: Send + 'static>(
+        &mut self,
+        el: &ActiveEventLoop,
+        show: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut App, &ActiveEventLoop, T) + Send + 'static,
+    ) {
+        if self.asking {
+            return;
+        }
+        self.asking = true;
+        let answered = move |app: &mut App, el: &ActiveEventLoop, answer: T| {
+            app.asking = false;
+            app.release_input();
+            then(app, el, answer);
+            app.redraw_all();
+        };
+        if cfg!(target_os = "macos") {
+            let answer = show();
+            return answered(self, el, answer);
+        }
+        let remote = self.remote.clone();
+        std::thread::spawn(move || {
+            let answer = show();
+            remote.later(move |app, el| answered(app, el, answer));
+        });
+    }
+
+    /// On Windows the dialog belongs to the player: in front of it, also when that is always on top
+    fn file_dialog(&self, title: &str) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new().set_title(title);
+        if cfg!(windows) { d.set_parent(&*self.wins[0].window) } else { d }
+    }
+
+    fn pick_files(&mut self, el: &ActiveEventLoop, then: fn(&mut App, Vec<PathBuf>)) {
+        let d = self.file_dialog("Open audio files").add_filter("Audio", meta::AUDIO_EXT).add_filter("Playlists", &["m3u", "m3u8"]);
+        self.ask(el, move || d.pick_files(), move |app, _, f| then(app, f.unwrap_or_default()));
+    }
+
+    fn pick_folder(&mut self, el: &ActiveEventLoop, title: &str, then: fn(&mut App, Vec<PathBuf>)) {
+        let d = self.file_dialog(title);
+        self.ask(el, move || d.pick_folder(), move |app, _, f| then(app, f.into_iter().collect()));
     }
 
     /// Loads files and starts playing the first new one
@@ -735,25 +780,18 @@ impl App {
     fn run_cmd(&mut self, el: &ActiveEventLoop, cmd: Cmd) {
         match cmd {
             Cmd::OpenFiles => {
-                let f = self.pick_files();
-                self.release_input();
-                self.play_files(f);
+                self.pick_files(el, App::play_files);
             }
-            Cmd::OpenFolder => {
-                let d = rfd::FileDialog::new().set_title("Open folder").pick_folder();
-                self.release_input();
-                if let Some(d) = d {
-                    self.play_files(vec![d]);
-                }
-            }
+            Cmd::OpenFolder => self.pick_folder(el, "Open folder", App::play_files),
             Cmd::ToggleEq => self.toggle_win(1),
             Cmd::TogglePl => self.toggle_win(2),
             Cmd::LoadSkin => {
-                let f = rfd::FileDialog::new().set_title("Load skin").add_filter("Winamp skin", &["wsz", "zip"]).pick_file();
-                self.release_input();
-                if let Some(f) = f {
-                    self.load_skin(Some(f.display().to_string()));
-                }
+                let d = self.file_dialog("Load skin").add_filter("Winamp skin", &["wsz", "zip"]);
+                self.ask(el, move || d.pick_file(), |app, _, f| {
+                    if let Some(f) = f {
+                        app.load_skin(Some(f.display().to_string()));
+                    }
+                });
             }
             Cmd::BaseSkin => self.load_skin(None),
             Cmd::ReloadSkin => self.load_skin(self.skin_path.clone()),
@@ -852,7 +890,7 @@ impl App {
                 if let Some(f) = self.token_form.take().filter(|_| self.mcp_tokens.len() < prefs::MAX_TOKENS) {
                     if let Some(t) = f.create() {
                         self.mcp_tokens.push(t);
-                        self.tokens_changed();
+                        self.tokens_changed(el);
                         self.copy_token(self.mcp_tokens.len() - 1);
                     }
                 }
@@ -860,15 +898,17 @@ impl App {
             Cmd::CopyToken(i) => self.copy_token(i),
             Cmd::RemoveToken(i) => {
                 let sure = "Remove this token? Assistants that use it from outside the local network can no longer connect.";
-                if i < self.mcp_tokens.len() && self.update_dialog(rfd::MessageLevel::Warning, sure, rfd::MessageButtons::YesNo) {
-                    self.mcp_tokens.remove(i);
-                    self.token_note = Some("Removed");
-                    self.tokens_changed();
-                }
-                self.release_input();
+                let Some(t) = self.mcp_tokens.get(i).cloned() else { return };
+                self.message(el, rfd::MessageLevel::Warning, sure, rfd::MessageButtons::YesNo, move |app, el, yes| {
+                    if yes {
+                        app.mcp_tokens.retain(|x| *x != t);
+                        app.token_note = Some("Removed");
+                        app.tokens_changed(el);
+                    }
+                });
             }
             Cmd::CheckUpdates => {
-                if self.update_rx.is_none() && self.restart_at.is_none() {
+                if self.update_rx.is_none() && self.restart_at.is_none() && !self.asking {
                     let (tx, rx) = std::sync::mpsc::channel();
                     updater::check(tx);
                     self.set_notice(Some("Checking for updates..."));
@@ -893,14 +933,18 @@ impl App {
         self.redraw_all();
     }
 
-    fn tokens_changed(&mut self) {
+    fn tokens_changed(&mut self, el: &ActiveEventLoop) {
+        let mut failed = None;
         if let Err(e) = tokens::save(&self.mcp_tokens) {
             // what the file has is what counts after a restart
             self.mcp_tokens = tokens::load();
             log::error(format!("Could not save the tokens: {e}"));
-            self.update_dialog(rfd::MessageLevel::Error, &format!("Could not save the tokens: {e}"), rfd::MessageButtons::Ok);
+            failed = Some(format!("Could not save the tokens: {e}"));
         }
         self.start_mcp();
+        if let Some(e) = failed {
+            self.message(el, rfd::MessageLevel::Error, &e, rfd::MessageButtons::Ok, |_, _, _| {});
+        }
     }
 
     fn copy_token(&mut self, i: usize) {
@@ -922,18 +966,8 @@ impl App {
     fn do_act(&mut self, el: &ActiveEventLoop, act: Act) {
         match act {
             Act::AddUrl => {}
-            Act::AddDir => {
-                let d = rfd::FileDialog::new().set_title("Add folder").pick_folder();
-                self.release_input();
-                if let Some(d) = d {
-                    self.add_files(vec![d]);
-                }
-            }
-            Act::AddFile => {
-                let f = self.pick_files();
-                self.release_input();
-                self.add_files(f);
-            }
+            Act::AddDir => self.pick_folder(el, "Add folder", App::add_files),
+            Act::AddFile => self.pick_files(el, App::add_files),
             Act::RemAll | Act::NewList => {
                 self.player.stop();
                 self.player.clear();
@@ -965,21 +999,18 @@ impl App {
             Act::FileInfo => self.open_info(el),
             Act::Skin => self.run_cmd(el, Cmd::LoadSkin),
             Act::SaveList => {
-                let f = rfd::FileDialog::new().set_title("Save playlist").add_filter("M3U playlist", &["m3u"]).set_file_name("playlist.m3u").save_file();
-                self.release_input();
-                if let Some(f) = f {
-                    match playlist::save_m3u(&f, &self.player.pl.entries) {
+                let d = self.file_dialog("Save playlist").add_filter("M3U playlist", &["m3u"]).set_file_name("playlist.m3u");
+                self.ask(el, move || d.save_file(), |app, _, f| {
+                    let Some(f) = f else { return };
+                    match playlist::save_m3u(&f, &app.player.pl.entries) {
                         Ok(()) => log::info(format!("Saved the playlist to {}", f.display())),
                         Err(e) => log::error(format!("Cannot save the playlist to {}: {e}", f.display())),
                     }
-                }
+                });
             }
             Act::LoadList => {
-                let f = rfd::FileDialog::new().set_title("Load playlist").add_filter("M3U playlist", &["m3u", "m3u8"]).pick_file();
-                self.release_input();
-                if let Some(f) = f {
-                    self.add_files(vec![f]);
-                }
+                let d = self.file_dialog("Load playlist").add_filter("M3U playlist", &["m3u", "m3u8"]);
+                self.ask(el, move || d.pick_file(), |app, _, f| app.add_files(f.into_iter().collect()));
             }
         }
         self.redraw_all();
@@ -1399,14 +1430,20 @@ impl App {
         }
     }
 
-    fn update_dialog(&self, level: rfd::MessageLevel, text: &str, buttons: rfd::MessageButtons) -> bool {
-        let r = rfd::MessageDialog::new()
-            .set_level(level)
-            .set_title("mormiAmp")
-            .set_description(text)
-            .set_buttons(buttons)
-            .show();
-        matches!(r, rfd::MessageDialogResult::Yes | rfd::MessageDialogResult::Ok)
+    /// A message box; `then` learns whether the answer was yes (or OK)
+    fn message(
+        &mut self,
+        el: &ActiveEventLoop,
+        level: rfd::MessageLevel,
+        text: &str,
+        buttons: rfd::MessageButtons,
+        then: impl FnOnce(&mut App, &ActiveEventLoop, bool) + Send + 'static,
+    ) {
+        let mut d = rfd::MessageDialog::new().set_level(level).set_title("mormiAmp").set_description(text).set_buttons(buttons);
+        if cfg!(windows) {
+            d = d.set_parent(&*self.wins[0].window);
+        }
+        self.ask(el, move || matches!(d.show(), rfd::MessageDialogResult::Yes | rfd::MessageDialogResult::Ok), then);
     }
 
     /// Says how an update goes, in the player's title and in the window's (taskbar, window list)
@@ -1423,6 +1460,17 @@ impl App {
             self.persist();
             return el.exit();
         }
+        // another dialog is open: the answer waits
+        if !self.asking && self.update_msg.as_ref().is_some_and(|(_, t)| Instant::now() >= *t) {
+            if let Some((msg, _)) = self.update_msg.take() {
+                self.update_rx = None;
+                self.tell_update(el, msg);
+            }
+            return;
+        }
+        if self.update_msg.is_some() {
+            return;
+        }
         let msg = loop {
             match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(updater::Msg::Progress(text))) => self.set_notice(Some(&text)),
@@ -1430,8 +1478,11 @@ impl App {
                 _ => return,
             }
         };
-        self.update_rx = None;
         self.set_notice(None);
+        self.update_msg = Some((msg, Instant::now() + Duration::from_millis(100)));
+    }
+
+    fn tell_update(&mut self, el: &ActiveEventLoop, msg: updater::Msg) {
         match &msg {
             updater::Msg::UpToDate => log::info("Update check: this is the latest version"),
             updater::Msg::Available(r) => log::info(format!("Update check: mormiAmp {} is available", r.version)),
@@ -1442,22 +1493,28 @@ impl App {
         use rfd::{MessageButtons as B, MessageLevel as L};
         match msg {
             updater::Msg::UpToDate => {
-                self.update_dialog(L::Info, &format!("mormiAmp {} is the latest version.", updater::VERSION), B::Ok);
+                self.message(el, L::Info, &format!("mormiAmp {} is the latest version.", updater::VERSION), B::Ok, |_, _, _| {});
             }
             updater::Msg::Failed(e) => {
-                self.update_dialog(L::Error, &format!("Update failed: {e}"), B::Ok);
+                self.message(el, L::Error, &format!("Update failed: {e}"), B::Ok, |_, _, _| {});
             }
             updater::Msg::Available(rel) => {
                 let notes: String = rel.notes.trim().chars().take(1200).collect();
                 let head = format!("mormiAmp {} is available (you have {}).\n\n{notes}\n\n", rel.version, updater::VERSION);
                 if rel.asset.is_some() && rel.sums_url.is_some() && updater::can_install() {
-                    if self.update_dialog(L::Info, &format!("{head}Download and install it now? The app restarts."), B::YesNo) {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        updater::update(&rel, tx);
-                        self.update_rx = Some(rx);
-                    }
-                } else if self.update_dialog(L::Info, &format!("{head}Open the release page to download it?"), B::YesNo) {
-                    updater::open_page(&rel.page);
+                    self.message(el, L::Info, &format!("{head}Download and install it now? The app restarts."), B::YesNo, move |app, _, yes| {
+                        if yes {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            updater::update(&rel, tx);
+                            app.update_rx = Some(rx);
+                        }
+                    });
+                } else {
+                    self.message(el, L::Info, &format!("{head}Open the release page to download it?"), B::YesNo, move |_, _, yes| {
+                        if yes {
+                            updater::open_page(&rel.page);
+                        }
+                    });
                 }
             }
             updater::Msg::Installed => {
@@ -1466,8 +1523,6 @@ impl App {
             }
             updater::Msg::Progress(_) => {}
         }
-        self.release_input();
-        self.redraw_all();
     }
 
     fn open_info(&mut self, el: &ActiveEventLoop) {

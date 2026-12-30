@@ -57,6 +57,13 @@ impl Remote {
         (Remote { jobs, proxy }, rx)
     }
 
+    /// Has the app do something when it gets to it
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn later(&self, f: impl FnOnce(&mut App, &ActiveEventLoop) + Send + 'static) {
+        let _ = self.jobs.send(Box::new(f));
+        let _ = self.proxy.send_event(());
+    }
+
     pub fn run<T: Send + 'static>(&self, f: impl FnOnce(&mut App, &ActiveEventLoop) -> Result<T, String> + Send + 'static) -> Result<T, String> {
         let (tx, rx) = channel();
         let end = Instant::now() + APP_PATIENCE;
