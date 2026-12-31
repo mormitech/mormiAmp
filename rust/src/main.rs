@@ -616,6 +616,19 @@ impl App {
         self.save_layout();
     }
 
+    /// The playlist window's size, in steps of 25 x 29 above the smallest
+    fn resize_playlist(&mut self, columns: i32, lines: i32) {
+        if (columns, lines) == ui::pl_units() {
+            return;
+        }
+        ui::set_pl_units(columns, lines);
+        let (w, h) = Kind::Playlist.size();
+        let _ = self.wins[2].window.request_inner_size(LogicalSize::new(w, h));
+        self.player.pl.clamp_scroll(rows());
+        self.mark_dirty();
+        self.redraw_all();
+    }
+
     fn component_without_main(&self, start: usize) -> Vec<usize> {
         let rects: Vec<Option<R>> = (0..self.wins.len()).map(|i| self.rect_of(i)).collect();
         let tol = self.tol();
@@ -2042,14 +2055,7 @@ impl ApplicationHandler for App {
                     if ri == index {
                         let (wu, hu) = ((x + gx - 275.0) / 25.0, (y + gy - 116.0) / 29.0);
                         let (wu, hu) = (wu.round().max(0.0) as i32, hu.round().max(0.0) as i32);
-                        if (wu, hu) != ui::pl_units() {
-                            ui::set_pl_units(wu, hu);
-                            let (w, h) = Kind::Playlist.size();
-                            let _ = self.wins[index].window.request_inner_size(LogicalSize::new(w, h));
-                            self.player.pl.clamp_scroll(rows());
-                            self.mark_dirty();
-                            self.redraw_all();
-                        }
+                        self.resize_playlist(wu, hu);
                     }
                 } else if let Some((from, px)) = self.title_drag.filter(|_| index == 0) {
                     let moved = (x - from).round() as i32;

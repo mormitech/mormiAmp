@@ -9,13 +9,18 @@ use std::{
 };
 
 use serde_json::{json, Map, Value};
-use winit::event_loop::ActiveEventLoop;
+use winit::{
+    dpi::{LogicalPosition, PhysicalPosition},
+    event_loop::ActiveEventLoop,
+    monitor::MonitorHandle,
+};
 
 use crate::{
     config,
     dialogs::Cmd,
     disk,
     draw::rows,
+    geom::R,
     log,
     mcp::{Remote, Server},
     meta,
@@ -24,7 +29,7 @@ use crate::{
     prefs, tokens, ui,
     ui::Btn,
     updater,
-    vis::Mode,
+    vis::{self, Mode},
     App,
 };
 
@@ -33,6 +38,9 @@ const NO_ANSWER: &str = "The disk does not answer";
 /// The equalizer's bands in Hz
 const BANDS: [&str; 10] = ["60", "170", "310", "600", "1000", "3000", "6000", "12000", "14000", "16000"];
 const FLAT: &str = "Flat";
+/// The visualization's refresh rates (`vis::RATES`) in frames per second
+const FPS: [u64; 4] = [70, 35, 18, 9];
+const WINDOWS: [&str; 3] = ["main", "equalizer", "playlist"];
 
 type Reply = Result<Value, String>;
 
@@ -69,6 +77,9 @@ pub fn tools() -> Vec<Value> {
     let bands: Map<String, Value> = BANDS.iter().map(|b| (b.to_string(), db.clone())).collect();
     let mut presets = vec![FLAT];
     presets.extend(ui::PRESETS.iter().map(|p| p.0));
+    let styles = vis::STYLES.map(|s| s.1.to_lowercase());
+    let scopes = vis::SCOPES.map(|s| s.1.to_lowercase());
+    let speeds = vis::SPEEDS.map(str::to_lowercase);
     let skins: Vec<String> = prefs::skins(None).into_iter().map(|s| s.0).collect();
     vec![
         tool("get_version", Read, "The version of mormiAmp and whether it is running.", json!({}), &[]),
@@ -82,7 +93,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "get_status",
             Read,
-            "Everything about the player now: state, current track, position, volume, modes, equalizer, windows and skin.",
+            "Everything about the player now: state, current track, position, volume, modes, equalizer, visualization, skin, and the windows with their places and the screens.",
             json!({}),
             &[],
         ),
@@ -128,6 +139,7 @@ pub fn tools() -> Vec<Value> {
             "Changes the equalizer. A preset is applied first, then the single values.",
             json!({
                 "enabled": flag("Equalizer on or off"),
+                "auto": flag("The Auto button. The player only remembers it, it does not change the sound"),
                 "preset": {"type": "string", "enum": presets},
                 "preamp_db": db,
                 "bands_db": {"type": "object", "description": "Gain in dB by band frequency in Hz; bands not given stay", "properties": bands, "additionalProperties": false},
@@ -226,6 +238,37 @@ pub fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            "set_visualization",
+            Change,
+            "Changes the visualization in the main window: which one it is, and the options of Winamp's visualization menu. What is not given stays.",
+            json!({
+                "mode": {"type": "string", "enum": ["spectrum", "oscilloscope", "none"]},
+                "refresh_rate_fps": {"type": "integer", "enum": FPS, "description": "Frames per second, about"},
+                "analyzer_style": {"type": "string", "enum": styles, "description": "Colours of the spectrum's bars"},
+                "peaks": flag("Show the falling peaks above the spectrum's bars"),
+                "bands": {"type": "string", "enum": ["thin", "thick"], "description": "Width of the spectrum's bars; thin is also called narrow"},
+                "analyzer_falloff": {"type": "string", "enum": speeds, "description": "How fast the bars fall"},
+                "peaks_falloff": {"type": "string", "enum": speeds, "description": "How fast the peaks fall"},
+                "oscilloscope_style": {"type": "string", "enum": scopes},
+            }),
+            &[],
+        ),
+        tool(
+            "set_window",
+            Change,
+            "Moves one of the player's windows, or changes the size of the playlist window. get_status tells where the windows and the screens are, in the \
+             same units. To show, hide or minimize windows, use set_display.",
+            json!({
+                "window": {"type": "string", "enum": WINDOWS},
+                "x": {"type": "integer", "description": "New left edge"},
+                "y": {"type": "integer", "description": "New top edge"},
+                "move_docked": flag("Windows docked to this one move along, as when it is dragged (default true). Docked to the equalizer or playlist, the main window stays"),
+                "columns": {"type": "integer", "minimum": 0, "maximum": ui::PL_UNITS_MAX, "description": "Only the playlist: its width, as steps of 25 pixels above the smallest"},
+                "rows": {"type": "integer", "minimum": 0, "maximum": ui::PL_UNITS_MAX, "description": "Only the playlist: its height, as steps of 29 pixels above the smallest"},
+            }),
+            &["window"],
+        ),
+        tool(
             "set_skin",
             Change,
             "Changes the skin. Give either name or file.",
@@ -268,7 +311,7 @@ pub fn scope(name: &str, args: &Value) -> u8 {
         "remove_tracks" | "remove_missing_tracks" | "clear_playlist" | "open_files" | "move_track" | "sort_playlist" | "save_playlist" => tokens::PLAYLIST,
         "edit_track_tags" => tokens::TAGS,
         // looks only, but at more than a token for playing music should show: what was played when, who connected
-        "set_display" | "set_skin" | "get_log" | "quit" => tokens::APP,
+        "set_display" | "set_visualization" | "set_window" | "set_skin" | "get_log" | "quit" => tokens::APP,
         _ => u8::MAX,
     }
 }
@@ -320,6 +363,13 @@ pub fn call(app: &Remote, name: &str, args: &Value) -> Reply {
                 })
             });
             Ok(json!({"running": false}))
+        }
+        "set_display" | "set_window" => {
+            let (name, args) = (name.to_string(), args.clone());
+            app.run(move |app, el| app.remote_call(el, &name, &args))?;
+            // the system moves and resizes windows a little later
+            thread::sleep(Duration::from_millis(200));
+            app.run(|app, _| Ok(app.display()))
         }
         _ => {
             let (name, args) = (name.to_string(), args.clone());
@@ -507,6 +557,42 @@ fn entry_json(i: usize, e: &Entry) -> Value {
     v
 }
 
+/// The desktop all screens share is measured in points on macOS, whatever the scale of a screen, and in pixels elsewhere
+fn desktop_unit(scale: f64) -> f64 {
+    if cfg!(target_os = "macos") { scale } else { 1.0 }
+}
+
+/// Whether enough of a window's title bar is on a screen to drag it. No screens: nobody knows.
+fn reachable(w: R, screens: &[R]) -> bool {
+    let wide = |s: &R| w.r.min(s.r) - w.l.max(s.l) >= 40;
+    screens.is_empty() || screens.iter().any(|s| wide(s) && w.t >= s.t && w.t + 10 <= s.b)
+}
+
+fn vis_json(o: &vis::Options) -> Value {
+    json!({
+        "refresh_rate_fps": FPS[o.rate],
+        "analyzer_style": vis::STYLES.iter().find(|s| s.0 == o.style).map(|s| s.1.to_lowercase()),
+        "peaks": o.peaks,
+        "bands": if o.thin { "thin" } else { "thick" },
+        "analyzer_falloff": vis::SPEEDS[o.falloff].to_lowercase(),
+        "peaks_falloff": vis::SPEEDS[o.peak_falloff].to_lowercase(),
+        "oscilloscope_style": vis::SCOPES.iter().find(|s| s.0 == o.scope).map(|s| s.1.to_lowercase()),
+    })
+}
+
+/// Same names as in `vis_json`; what is not given stays
+fn set_vis_options(o: &mut vis::Options, args: &Value) {
+    let is = |k: &str, name: &str| args[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case(name));
+    let speed = |k: &str| vis::SPEEDS.iter().position(|s| is(k, s));
+    o.rate = FPS.iter().position(|f| args["refresh_rate_fps"].as_u64() == Some(*f)).unwrap_or(o.rate);
+    o.style = vis::STYLES.iter().find(|s| is("analyzer_style", s.1)).map_or(o.style, |s| s.0);
+    o.peaks = args["peaks"].as_bool().unwrap_or(o.peaks);
+    o.thin = args["bands"].as_str().map_or(o.thin, |b| b == "thin");
+    o.falloff = speed("analyzer_falloff").unwrap_or(o.falloff);
+    o.peak_falloff = speed("peaks_falloff").unwrap_or(o.peak_falloff);
+    o.scope = vis::SCOPES.iter().find(|s| is("oscilloscope_style", s.1)).map_or(o.scope, |s| s.0);
+}
+
 impl App {
     /// Starts or stops the MCP server, as set in Preferences
     pub fn start_mcp(&mut self) {
@@ -553,7 +639,7 @@ impl App {
 
     fn equalizer(&self) -> Value {
         let bands: Map<String, Value> = BANDS.iter().zip(&self.st.eq[1..]).map(|(b, v)| (b.to_string(), json!(to_db(*v)))).collect();
-        json!({"enabled": self.st.eq_on, "preamp_db": to_db(self.st.eq[0]), "bands_db": bands})
+        json!({"enabled": self.st.eq_on, "auto": self.st.eq_auto, "preamp_db": to_db(self.st.eq[0]), "bands_db": bands})
     }
 
     fn minimized(&self) -> bool {
@@ -569,17 +655,121 @@ impl App {
             "windowshade": ui::main_shaded(),
             "always_on_top": self.on_top,
             "time": if self.st.remaining { "remaining" } else { "elapsed" },
-            "visualization": match self.player.vis.mode {
-                Mode::Bars => "spectrum",
-                Mode::Scope => "oscilloscope",
-                Mode::Off => "none",
-            },
+            "visualization": self.vis_mode(),
+            "visualization_options": vis_json(&self.player.vis.opt),
             "scroll_title": self.scroll_title,
             "track_numbers": self.track_numbers,
             "playlist_font_size": ui::pl_font(),
             "snap_distance": self.snap,
             "skin": prefs::skins(self.skin_path.as_deref()).into_iter().find(|s| s.1).map(|s| s.0),
+            "windows": self.windows(),
+            "screens": self.screens().iter().map(|(r, primary)| {
+                json!({"x": r.l, "y": r.t, "width": r.r - r.l, "height": r.b - r.t, "primary": primary})
+            }).collect::<Vec<_>>(),
         })
+    }
+
+    fn vis_mode(&self) -> &'static str {
+        match self.player.vis.mode {
+            Mode::Bars => "spectrum",
+            Mode::Scope => "oscilloscope",
+            Mode::Off => "none",
+        }
+    }
+
+    /// Where a window is, on the desktop all screens share. None where the system does not tell (Wayland).
+    fn place(&self, i: usize) -> Option<R> {
+        let w = &self.wins[i].window;
+        let (p, s, u) = (w.outer_position().ok()?, w.inner_size(), desktop_unit(w.scale_factor()));
+        let n = |v: f64| (v / u).round() as i32;
+        let (l, t) = (n(p.x as f64), n(p.y as f64));
+        Some(R { l, t, r: l + n(s.width as f64), b: t + n(s.height as f64) })
+    }
+
+    /// The screens, and which one is the primary
+    fn screens(&self) -> Vec<(R, bool)> {
+        let w = &self.wins[0].window;
+        let primary = w.primary_monitor();
+        let screen = |m: MonitorHandle| {
+            let (p, s, u) = (m.position(), m.size(), desktop_unit(m.scale_factor()));
+            let n = |v: f64| (v / u).round() as i32;
+            let (l, t) = (n(p.x as f64), n(p.y as f64));
+            (R { l, t, r: l + n(s.width as f64), b: t + n(s.height as f64) }, primary.as_ref() == Some(&m))
+        };
+        w.available_monitors().map(screen).collect()
+    }
+
+    fn windows(&self) -> Value {
+        let mut out = Map::new();
+        // Windows parks minimized windows far off the screen
+        let minimized = self.minimized();
+        for (i, name) in WINDOWS.iter().enumerate() {
+            let mut v = json!({"visible": self.wins[i].visible && !minimized});
+            if let Some(r) = self.place(i).filter(|_| !minimized) {
+                v["x"] = json!(r.l);
+                v["y"] = json!(r.t);
+                v["width"] = json!(r.r - r.l);
+                v["height"] = json!(r.b - r.t);
+            }
+            if i == 2 {
+                let (columns, rows) = ui::pl_units();
+                v["columns"] = json!(columns);
+                v["rows"] = json!(rows);
+            }
+            out.insert(name.to_string(), v);
+        }
+        out.into()
+    }
+
+    fn set_window(&mut self, args: &Value) -> Result<(), String> {
+        let i = WINDOWS.iter().position(|w| args["window"] == *w).ok_or("Unknown window")?;
+        let int = |k: &str| args[k].as_i64().map(|v| v.clamp(-1_000_000, 1_000_000) as i32);
+        let (x, y, columns, rows) = (int("x"), int("y"), int("columns"), int("rows"));
+        if [x, y, columns, rows].iter().all(Option::is_none) {
+            return Err("Give x, y, columns or rows".into());
+        }
+        if i != 2 && (columns.is_some() || rows.is_some()) {
+            return Err("Only the playlist window can change its size; set_display has double_size and windowshade for the main window".into());
+        }
+        // checked before anything changes
+        let mut moves = Vec::new();
+        if x.is_some() || y.is_some() {
+            if self.minimized() {
+                return Err("The player is minimized; set_display with minimized false brings it back".into());
+            }
+            let now = self.place(i).ok_or("This system does not let a program place its windows")?;
+            let (dx, dy) = (x.map_or(0, |x| x - now.l), y.map_or(0, |y| y - now.t));
+            let screens: Vec<R> = self.screens().into_iter().map(|s| s.0).collect();
+            if !reachable(now.shift(dx, dy), &screens) {
+                return Err("The window's title bar would be off the screens; get_status lists them".into());
+            }
+            let group = if args["move_docked"] == false { vec![i] } else { self.docked_with(i) };
+            moves = group.into_iter().filter_map(|j| self.place(j).map(|r| (j, r.shift(dx, dy)))).collect();
+        }
+        if columns.is_some() || rows.is_some() {
+            let now = ui::pl_units();
+            self.resize_playlist(columns.unwrap_or(now.0), rows.unwrap_or(now.1));
+        }
+        for (j, r) in moves {
+            let w = &self.wins[j].window;
+            if cfg!(target_os = "macos") {
+                w.set_outer_position(LogicalPosition::new(r.l, r.t));
+            } else {
+                w.set_outer_position(PhysicalPosition::new(r.l, r.t));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_visualization(&mut self, args: &Value) {
+        let text = |k: &str| args[k].as_str();
+        match text("mode") {
+            Some("spectrum") => self.set_vis(Mode::Bars),
+            Some("oscilloscope") => self.set_vis(Mode::Scope),
+            Some(_) => self.set_vis(Mode::Off),
+            None => {}
+        }
+        set_vis_options(&mut self.player.vis.opt, args);
     }
 
     fn remote_call(&mut self, el: &ActiveEventLoop, name: &str, args: &Value) -> Reply {
@@ -648,6 +838,7 @@ impl App {
                         self.st.eq[i + 1] = from_db(v);
                     }
                 }
+                self.st.eq_auto = flag("auto").unwrap_or(self.st.eq_auto);
                 self.st.eq_on = flag("enabled").unwrap_or(self.st.eq_on);
                 self.player.engine.set_eq(self.st.eq_on, &self.st.eq);
                 self.mark_dirty();
@@ -687,7 +878,19 @@ impl App {
             ),
             "set_display" => {
                 self.set_display(el, args);
-                return Ok(self.display());
+                return Ok(Value::Null);
+            }
+            "set_visualization" => {
+                self.set_visualization(args);
+                self.mark_dirty();
+                self.redraw_all();
+                return Ok(json!({"mode": self.vis_mode(), "options": vis_json(&self.player.vis.opt)}));
+            }
+            "set_window" => {
+                self.set_window(args)?;
+                self.mark_dirty();
+                self.redraw_all();
+                return Ok(Value::Null);
             }
             "set_skin" => {
                 match (args["name"].as_str(), args["file"].as_str()) {
@@ -761,11 +964,8 @@ impl App {
         if let Some(t) = args["time"].as_str() {
             self.set_time_mode(t == "remaining");
         }
-        match args["visualization"].as_str() {
-            Some("spectrum") => self.set_vis(Mode::Bars),
-            Some("oscilloscope") => self.set_vis(Mode::Scope),
-            Some(_) => self.set_vis(Mode::Off),
-            None => {}
+        if args["visualization"].is_string() {
+            self.set_visualization(&json!({"mode": args["visualization"]}));
         }
         if let Some(px) = args["playlist_font_size"].as_i64() {
             ui::set_pl_font(px as i32);
@@ -799,6 +999,35 @@ mod tests {
                 assert!(t["inputSchema"]["properties"].get(r.as_str().unwrap()).is_some(), "{name}: {r}");
             }
         }
+    }
+
+    /// Every option of the visualization menu can be set, and reads back as it was set
+    #[test]
+    fn visualization_options() {
+        let all = tools();
+        let props = &all.iter().find(|t| t["name"] == "set_visualization").unwrap()["inputSchema"]["properties"];
+        for (key, schema) in props.as_object().unwrap().iter().filter(|(k, _)| *k != "mode") {
+            let values = schema["enum"].as_array().cloned().unwrap_or(vec![json!(true), json!(false)]);
+            for v in values {
+                let mut o = vis::Options::default();
+                let mut want = vis_json(&o);
+                set_vis_options(&mut o, &json!({key: v}));
+                want[key] = v;
+                assert_eq!(vis_json(&o), want);
+            }
+        }
+        assert_eq!(props.as_object().unwrap().len() - 1, vis_json(&vis::Options::default()).as_object().unwrap().len());
+        for (label, fps) in vis::RATES.iter().zip(FPS) {
+            assert!(label.contains(&format!("~{fps} fps")));
+        }
+    }
+
+    #[test]
+    fn windows_stay_reachable() {
+        let screens = [R { l: 0, t: 0, r: 1920, b: 1080 }, R { l: -1280, t: 200, r: 0, b: 920 }];
+        let at = |x, y| reachable(R { l: x, t: y, r: x + 275, b: y + 116 }, &screens);
+        assert!(at(0, 0) && at(1880, 1070) && at(-1280, 200) && at(-100, 0));
+        assert!(!at(1900, 0) && !at(0, -1) && !at(0, 1075) && !at(-1280, 0));
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub fn set_main_shaded(v: bool) {
     MAIN_SHADED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Most steps the playlist window can grow by, each way
+pub const PL_UNITS_MAX: i32 = 40;
+
 /// The playlist grows in steps of 25 x 29 pixels (webamp)
 pub fn pl_units() -> (i32, i32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -43,8 +46,8 @@ pub fn pl_units() -> (i32, i32) {
 
 pub fn set_pl_units(w: i32, h: i32) {
     use std::sync::atomic::Ordering::Relaxed;
-    PL_WU.store(w.clamp(0, 40), Relaxed);
-    PL_HU.store(h.clamp(0, 40), Relaxed);
+    PL_WU.store(w.clamp(0, PL_UNITS_MAX), Relaxed);
+    PL_HU.store(h.clamp(0, PL_UNITS_MAX), Relaxed);
 }
 
 impl Kind {
