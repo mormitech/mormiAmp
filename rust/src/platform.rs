@@ -177,6 +177,11 @@ pub fn install_open_handler() {
     let cls = obj.class();
     unsafe {
         let imp: Imp = std::mem::transmute(open_files as extern "C" fn(&AnyObject, Sel, &NSApplication, &NSArray<NSString>));
+        // AppKit would also open what is on the command line, which the app reads itself
+        let (key, no) = (NSString::from_str("NSTreatUnknownArgumentsAsOpen"), NSString::from_str("NO"));
+        let off: objc2::rc::Retained<AnyObject> = objc2::msg_send_id![objc2::class!(NSDictionary), dictionaryWithObject: &*no, forKey: &*key];
+        let defaults: objc2::rc::Retained<AnyObject> = objc2::msg_send_id![objc2::class!(NSUserDefaults), standardUserDefaults];
+        let _: () = objc2::msg_send![&defaults, registerDefaults: &*off];
         class_addMethod(cls as *const _ as *mut _, sel!(application:openFiles:).as_ptr(), Some(imp), c"v@:@@".as_ptr());
     }
 }
