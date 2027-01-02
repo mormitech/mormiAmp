@@ -61,6 +61,8 @@ pub enum Cmd {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     PrefsPage(Page),
     Snap(i32),
+    NewInstance,
+    ShellMenu,
     ScrollTitle,
     TrackNumbers,
     FontSize(i32),

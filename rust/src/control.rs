@@ -220,7 +220,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "set_display",
             Change,
-            "Changes the player's windows and what they show.",
+            "Changes the player's windows, what they show, and how files are opened from outside.",
             json!({
                 "equalizer_window": flag("Show the equalizer"),
                 "playlist_window": flag("Show the playlist"),
@@ -230,6 +230,8 @@ pub fn tools() -> Vec<Value> {
                 "always_on_top": flag("Keep the player above other windows"),
                 "time": {"type": "string", "enum": ["elapsed", "remaining"]},
                 "visualization": {"type": "string", "enum": ["spectrum", "oscilloscope", "none"]},
+                "new_instance": flag("Files the user opens from outside the player (file manager, command line) get a player of their own; off: they replace the playlist of the one that is open"),
+                "file_menu": flag("Show \"Open in mormiAmp\" and \"Add to mormiAmp playlist\" in the right-click menu of files and folders (on macOS this is in the System Settings and not changed here)"),
                 "scroll_title": flag("Scroll long titles"),
                 "track_numbers": flag("Show track numbers in the playlist"),
                 "playlist_font_size": {"type": "integer", "minimum": config::FONT_MIN, "maximum": config::FONT_MAX, "description": "Pixels"},
@@ -642,6 +644,16 @@ impl App {
         json!({"enabled": self.st.eq_on, "auto": self.st.eq_auto, "preamp_db": to_db(self.st.eq[0]), "bands_db": bands})
     }
 
+    /// Out of the minimized state
+    pub fn restore(&mut self) {
+        if self.minimized() {
+            self.wins[0].window.set_minimized(false);
+            for i in std::mem::take(&mut self.minimised) {
+                self.wins[i].window.set_visible(true);
+            }
+        }
+    }
+
     fn minimized(&self) -> bool {
         self.wins[0].window.is_minimized().unwrap_or(false)
     }
@@ -657,6 +669,8 @@ impl App {
             "time": if self.st.remaining { "remaining" } else { "elapsed" },
             "visualization": self.vis_mode(),
             "visualization_options": vis_json(&self.player.vis.opt),
+            "new_instance": self.new_instance,
+            "file_menu": self.shell_menu,
             "scroll_title": self.scroll_title,
             "track_numbers": self.track_numbers,
             "playlist_font_size": ui::pl_font(),
@@ -757,6 +771,7 @@ impl App {
             } else {
                 w.set_outer_position(PhysicalPosition::new(r.l, r.t));
             }
+            self.aside = 0;
         }
         Ok(())
     }
@@ -942,11 +957,8 @@ impl App {
     fn set_display(&mut self, el: &ActiveEventLoop, args: &Value) {
         let flag = |k: &str| args[k].as_bool();
         // out of the minimized state first and into it last: the other windows follow
-        if flag("minimized") == Some(false) && self.minimized() {
-            self.wins[0].window.set_minimized(false);
-            for i in std::mem::take(&mut self.minimised) {
-                self.wins[i].window.set_visible(true);
-            }
+        if flag("minimized") == Some(false) {
+            self.restore();
         }
         for (key, now, cmd) in [
             ("equalizer_window", self.st.eq_visible, Cmd::ToggleEq),
@@ -954,6 +966,8 @@ impl App {
             ("double_size", self.st.doubled, Cmd::DoubleSize),
             ("windowshade", ui::main_shaded(), Cmd::Shade),
             ("always_on_top", self.on_top, Cmd::AlwaysOnTop),
+            ("new_instance", self.new_instance, Cmd::NewInstance),
+            ("file_menu", self.shell_menu, Cmd::ShellMenu),
             ("scroll_title", self.scroll_title, Cmd::ScrollTitle),
             ("track_numbers", self.track_numbers, Cmd::TrackNumbers),
         ] {

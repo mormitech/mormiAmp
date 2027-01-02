@@ -78,7 +78,12 @@ Root: HKCU; Subkey: "Software\mormiAmp\Capabilities\FileAssociations"; ValueType
 Name: "{autoprograms}\mormiAmp"; Filename: "{app}\mormiamp.exe"
 
 [Run]
+; "Open in mormiAmp" and "Add to mormiAmp playlist" in Explorer's menu, unless turned off in Preferences (src/shell_menu.rs)
+Filename: "{app}\mormiamp.exe"; Parameters: "--file-menu on"; Flags: runhidden waituntilterminated
 Filename: "{app}\mormiamp.exe"; Description: "Start mormiAmp"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\mormiamp.exe"; Parameters: "--file-menu off"; Flags: runhidden waituntilterminated; RunOnceId: "FileMenu"
 
 [Code]
 // taskkill returns before Windows has released the file of the killed process, so wait a moment before the installer

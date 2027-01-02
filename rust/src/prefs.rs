@@ -51,6 +51,9 @@ pub struct Values {
     pub doubled: bool,
     pub shaded: bool,
     pub remaining: bool,
+    pub new_instance: bool,
+    /// None where the system's own settings decide
+    pub shell_menu: Option<bool>,
     pub scroll_title: bool,
     pub vis: vis::Mode,
     pub vis_options: vis::Options,
@@ -152,6 +155,11 @@ pub fn widgets(page: Page, v: &Values) -> Vec<Widget> {
             add("Always on top", Control::Check(v.on_top, Cmd::AlwaysOnTop));
             let snap = if v.snap == 0 { "Off".to_string() } else { format!("{} px", v.snap) };
             add("Snap distance", Control::Stepper(snap, Cmd::Snap(v.snap - SNAP_STEP), Cmd::Snap(v.snap + SNAP_STEP)));
+            add("Files opened from outside mormiAmp", Control::Heading);
+            add("Open files in a new instance", Control::Check(v.new_instance, Cmd::NewInstance));
+            if let Some(on) = v.shell_menu {
+                add("Show mormiAmp in the right-click menu", Control::Check(on, Cmd::ShellMenu));
+            }
             add("Updates", Control::Heading);
             add(&format!("mormiAmp {}", v.version), Control::Text);
             add(if v.checking { "Checking..." } else { "Check for updates..." }, Control::Button(Cmd::CheckUpdates));
@@ -457,6 +465,8 @@ mod tests {
             doubled: false,
             shaded: false,
             remaining: false,
+            new_instance: false,
+            shell_menu: Some(true),
             scroll_title: true,
             vis: vis::Mode::Bars,
             vis_options: vis::Options::default(),

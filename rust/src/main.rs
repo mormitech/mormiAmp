@@ -14,6 +14,7 @@ mod disk;
 mod draw;
 mod font;
 mod geom;
+mod instance;
 mod log;
 mod mcp;
 mod media;
@@ -25,6 +26,7 @@ mod player;
 mod playlist;
 mod prefs;
 mod share;
+mod shell_menu;
 mod skin;
 mod spline;
 mod tokens;
@@ -150,6 +152,16 @@ struct App {
     on_top: bool,
     /// snap distance in logical pixels, 0 is off
     snap: i32,
+    /// files opened from outside get a player of their own
+    new_instance: bool,
+    shell_menu: bool,
+    /// how other mormiAmps find this one
+    instance: Option<instance::Instance>,
+    started: Instant,
+    /// files were opened here from outside
+    used: bool,
+    /// how far this player was put beside the ones already open, in logical pixels; not part of the saved layout
+    aside: i32,
     scroll_title: bool,
     track_numbers: bool,
     /// playlist resize in progress: window index and the offset from the cursor to the bottom-right corner
@@ -176,7 +188,7 @@ struct App {
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<()>) -> Self {
+    fn new(proxy: EventLoopProxy<()>, instance: Option<instance::Instance>) -> Self {
         let (remote, jobs) = mcp::Remote::new(proxy.clone());
         let settings = config::load_settings();
         let skin_path = settings.skin.clone();
@@ -261,6 +273,12 @@ impl App {
             asking: false,
             on_top: settings.on_top,
             snap: settings.snap,
+            new_instance: settings.new_instance,
+            shell_menu: settings.shell_menu,
+            started: Instant::now(),
+            used: false,
+            aside: instance.as_ref().map_or(0, |i| (i.others.min(8) * 30) as i32),
+            instance,
             scroll_title: settings.scroll_title,
             track_numbers: settings.track_numbers,
             resize: None,
@@ -279,12 +297,6 @@ impl App {
             proxy,
         };
         app.start_mcp();
-        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        if !args.is_empty() {
-            // files given on the command line start playing
-            app.player.clear();
-            app.player.add(args, true);
-        }
         app.apply_audio();
         app
     }
@@ -317,6 +329,8 @@ impl App {
             shaded: ui::main_shaded(),
             pl_size: ui::pl_units(),
             snap: self.snap,
+            new_instance: self.new_instance,
+            shell_menu: self.shell_menu,
             scroll_title: self.scroll_title,
             track_numbers: self.track_numbers,
             pl_font: ui::pl_font(),
@@ -500,6 +514,7 @@ impl App {
             let s = m.size();
             R { l: p.x, t: p.y, r: p.x + s.width as i32, b: p.y + s.height as i32 }
         });
+        self.aside = 0;
         self.drag = Some(Drag { index, origin, grab: self.wins[index].cursor, group, others, screen });
     }
 
@@ -542,7 +557,7 @@ impl App {
             }
         };
         let layout = Saved {
-            main: ((m.x as f64 / s).round() as i32, (m.y as f64 / s).round() as i32),
+            main: ((m.x as f64 / s).round() as i32 - self.aside, (m.y as f64 / s).round() as i32 - self.aside),
             doubled: self.st.doubled,
             eq: sub(1),
             pl: sub(2),
@@ -715,6 +730,36 @@ impl App {
         self.player.add(paths, false);
     }
 
+    /// Files from a file manager or the command line
+    fn open_from_outside(&mut self, b: instance::Batch) {
+        for (what, files) in [("Opened", &b.open), ("Added", &b.add)] {
+            if let Some(f) = files.first() {
+                log::info(format!("{what} from outside: {} files or folders, the first is {}", files.len(), f.display()));
+            }
+        }
+        if !b.open.is_empty() {
+            // macOS gives everything to the player that runs; if it was started just for these files, they are right here
+            let fresh = !self.used && self.started.elapsed() < Duration::from_secs(3);
+            if b.system && self.new_instance && !fresh {
+                let args: Vec<_> = std::iter::once("--new".into()).chain(b.open.iter().map(|p| p.clone().into_os_string())).collect();
+                match platform::start_player(&args, true) {
+                    Ok(()) => return self.add_files(b.add),
+                    Err(e) => log::error(format!("Cannot start another mormiAmp: {e}")),
+                }
+            }
+            if b.more {
+                self.add_files(b.open);
+            } else {
+                self.player.clear();
+                self.play_files(b.open);
+            }
+            self.restore();
+            self.wins[0].window.focus_window();
+        }
+        self.add_files(b.add);
+        self.used = true;
+    }
+
     fn after_list_change(&mut self) {
         let n = self.player.pl.entries.len();
         self.player.pl.clamp_scroll(rows());
@@ -870,6 +915,16 @@ impl App {
                 }
             }
             Cmd::Snap(px) => self.snap = px.clamp(0, config::SNAP_MAX),
+            Cmd::NewInstance => {
+                self.new_instance = !self.new_instance;
+                // the next mormiAmp that is started reads it
+                self.persist();
+            }
+            Cmd::ShellMenu if shell_menu::HERE => {
+                self.shell_menu = !self.shell_menu;
+                shell_menu::set(self.shell_menu);
+            }
+            Cmd::ShellMenu => {}
             Cmd::ScrollTitle => {
                 self.scroll_title = !self.scroll_title;
                 self.marquee_px = 0;
@@ -1247,6 +1302,7 @@ impl App {
                     Item::checked("Double size", Cmd::DoubleSize, self.st.doubled).hint("Ctrl+D"),
                     Item::checked("Windowshade mode", Cmd::Shade, ui::main_shaded()).hint("Ctrl+W"),
                     Item::checked("Always on top", Cmd::AlwaysOnTop, self.on_top),
+                    Item::checked("Open files in a new instance", Cmd::NewInstance, self.new_instance),
                     Item::checked("Scroll the song title", Cmd::ScrollTitle, self.scroll_title),
                     Item::submenu("Snap distance", snap),
                     Item::sep(),
@@ -1370,6 +1426,8 @@ impl App {
             doubled: self.st.doubled,
             shaded: ui::main_shaded(),
             remaining: self.st.remaining,
+            new_instance: self.new_instance,
+            shell_menu: shell_menu::HERE.then_some(self.shell_menu),
             scroll_title: self.scroll_title,
             vis: self.player.vis.mode,
             vis_options: self.player.vis.opt,
@@ -1875,6 +1933,7 @@ impl ApplicationHandler for App {
             }
         };
 
+        let origin = (origin.0 + self.aside as f64, origin.1 + self.aside as f64);
         self.create(event_loop, Kind::Main, origin.0, origin.1, true);
         self.create(event_loop, Kind::Equalizer, origin.0 + eq.dx as f64, origin.1 + eq.dy as f64, eq.visible);
         self.create(event_loop, Kind::Playlist, origin.0 + pl.dx as f64, origin.1 + pl.dy as f64, pl.visible);
@@ -1884,6 +1943,7 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "macos")]
         {
             self.menubar = menubar::MenuBar::new();
+            platform::provide_services();
         }
     }
 
@@ -1901,12 +1961,8 @@ impl ApplicationHandler for App {
         if Instant::now() >= self.next_tick {
             self.poll_menu_bar(event_loop);
         }
-        let opened = platform::take_opened();
-        if !opened.is_empty() {
-            log::info(format!("Opened by the system: {} files, the first is {}", opened.len(), opened[0].display()));
-            // "Open with": these files replace the playlist and start playing
-            self.player.clear();
-            self.player.add(opened, true);
+        if let Some(b) = instance::take() {
+            self.open_from_outside(b);
         }
         self.process_dropped();
         let now = Instant::now();
@@ -2006,6 +2062,9 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 self.wins[index].focused = focused;
                 if focused {
+                    if let Some(i) = &self.instance {
+                        i.touch();
+                    }
                     // the whole player comes forward together, not just the clicked window
                     for (i, w) in self.wins.iter().enumerate() {
                         if i != index && w.visible {
@@ -2467,15 +2526,30 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        // the installer, which has no window to show
+        Some("--file-menu") => {
+            let on = std::env::args_os().nth(2).is_some_and(|a| a == "on");
+            return if on && config::load_settings().shell_menu { shell_menu::set(true) } else { shell_menu::set(false) };
+        }
         _ => {}
     }
     updater::clean_up();
+    let (done, instance) = instance::start(instance::parse_args(std::env::args_os().skip(1)));
+    if done {
+        return;
+    }
     log::start();
+    if let Err(e) = &instance {
+        log::warning(format!("Files opened later will start another mormiAmp: {e}"));
+    }
     updater::report_last();
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     platform::install_open_handler();
-    let mut app = App::new(event_loop.create_proxy());
+    let mut app = App::new(event_loop.create_proxy(), instance.ok());
+    if app.shell_menu {
+        shell_menu::keep();
+    }
     event_loop.run_app(&mut app).expect("run");
     // the settings are saved by now
     updater::restart();
