@@ -10,7 +10,6 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{channel, Receiver, Sender},
@@ -24,7 +23,7 @@ use serde_json::{json, Value};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use crate::{
-    config, control, log,
+    config, control, log, platform,
     tokens::{self, Token},
     updater, App,
 };
@@ -483,20 +482,7 @@ fn call_app(name: &str, args: &Value) -> Result<Value, String> {
 }
 
 fn start_app() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bundle = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"));
-    let mut cmd = match bundle {
-        Some(app) if cfg!(target_os = "macos") => {
-            let mut c = Command::new("/usr/bin/open");
-            c.arg("-g").arg(app);
-            c
-        }
-        _ => Command::new(&exe),
-    };
-    // the player goes on when the client ends this process and its group
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    updater::spawn_detached(&mut cmd).map_err(|e| format!("Cannot start mormiAmp: {e}"))
+    platform::start_player(&[], false).map_err(|e| format!("Cannot start mormiAmp: {e}"))
 }
 
 #[cfg(test)]

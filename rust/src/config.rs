@@ -63,6 +63,10 @@ pub struct Settings {
     pub pl_size: (i32, i32),
     /// snap distance in logical pixels, 0 is off
     pub snap: i32,
+    /// files opened from outside get a player of their own instead of the one that is open
+    pub new_instance: bool,
+    /// mormiAmp is in the right-click menu of files and folders (Windows, Linux)
+    pub shell_menu: bool,
     pub scroll_title: bool,
     pub track_numbers: bool,
     /// playlist font size in pixels
@@ -97,6 +101,8 @@ impl Default for Settings {
             shaded: false,
             pl_size: (0, 4),
             snap: 15,
+            new_instance: false,
+            shell_menu: true,
             scroll_title: true,
             track_numbers: true,
             pl_font: 8,
@@ -144,6 +150,8 @@ fn parse_settings(text: &str) -> Settings {
                 }
             }
             "snap" => s.snap = v.parse().unwrap_or(s.snap).clamp(0, SNAP_MAX),
+            "new_instance" => s.new_instance = v == "1",
+            "shell_menu" => s.shell_menu = v == "1",
             "scroll_title" => s.scroll_title = v == "1",
             "track_numbers" => s.track_numbers = v == "1",
             "pl_font" => s.pl_font = v.parse().unwrap_or(s.pl_font).clamp(FONT_MIN, FONT_MAX),
@@ -188,7 +196,7 @@ fn merge(file: &Settings, known: &Settings, now: &Settings) -> String {
 fn format_settings(s: &Settings) -> String {
     let eq: Vec<String> = s.eq.iter().map(|v| format!("{v:.3}")).collect();
     format!(
-        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nvis_options {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\nmcp {}\nmcp_port {}\n",
+        "volume {:.3}\nbalance {:.3}\neq_on {}\neq_auto {}\neq {}\nshuffle {}\nrepeat {}\nremaining {}\nvis {}\nvis_options {}\nskin {}\ncurrent {}\non_top {}\nshaded {}\npl_size {},{}\nsnap {}\nnew_instance {}\nshell_menu {}\nscroll_title {}\ntrack_numbers {}\npl_font {}\nmcp {}\nmcp_port {}\n",
         s.volume,
         s.balance,
         s.eq_on as i32,
@@ -206,6 +214,8 @@ fn format_settings(s: &Settings) -> String {
         s.pl_size.0,
         s.pl_size.1,
         s.snap,
+        s.new_instance as i32,
+        s.shell_menu as i32,
         s.scroll_title as i32,
         s.track_numbers as i32,
         s.pl_font,
@@ -266,7 +276,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip() {
         let vis_options = vis::Options { thin: true, rate: 2, ..Default::default() };
-        let s = Settings { snap: 0, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, mcp: false, mcp_port: 5000, vis_options, ..Settings::default() };
+        let s = Settings { snap: 0, new_instance: true, shell_menu: false, scroll_title: false, track_numbers: false, pl_font: 14, on_top: true, mcp: false, mcp_port: 5000, vis_options, ..Settings::default() };
         let back = parse_settings(&format_settings(&s));
         assert_eq!(format!("{s:?}"), format!("{back:?}"));
     }
@@ -286,7 +296,7 @@ mod tests {
     #[test]
     fn old_and_bad_settings_get_sane_values() {
         let s = parse_settings("volume 0.5\n");
-        assert!(s.scroll_title && s.track_numbers && s.mcp);
+        assert!(!s.new_instance && s.shell_menu && s.scroll_title && s.track_numbers && s.mcp);
         assert_eq!((s.snap, s.pl_font), (15, 8));
         let s = parse_settings("snap 9999\npl_font 0\n");
         assert_eq!((s.snap, s.pl_font), (SNAP_MAX, FONT_MIN));

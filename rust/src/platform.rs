@@ -125,11 +125,27 @@ pub fn scroll_inverted() -> bool {
     false
 }
 
-/// Files the system asked us to open ("Open with", double-click in the Finder), waiting for the UI to pick them up.
-static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-pub fn take_opened() -> Vec<std::path::PathBuf> {
-    std::mem::take(&mut *OPENED.lock().unwrap())
+/// Starts another mormiAmp. `own` is for a player next to this one; otherwise macOS only starts it if none runs.
+pub fn start_player(args: &[std::ffi::OsString], own: bool) -> Result<(), String> {
+    use std::process::Command;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bundle = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"));
+    let mut cmd = match bundle {
+        Some(app) if cfg!(target_os = "macos") => {
+            let mut c = Command::new("/usr/bin/open");
+            c.arg(if own { "-n" } else { "-g" }).arg(app);
+            if !args.is_empty() {
+                c.arg("--args");
+            }
+            c
+        }
+        _ => Command::new(&exe),
+    };
+    cmd.args(args);
+    // the player goes on when whoever started this process ends it and its group
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    crate::updater::spawn_detached(&mut cmd)
 }
 
 /// macOS hands opened files over as an Apple event, not on the command line; winit does not forward it.
@@ -144,12 +160,10 @@ pub fn install_open_handler() {
     use objc2_app_kit::{NSApplication, NSApplicationDelegateReply};
     use objc2_foundation::{MainThreadMarker, NSArray, NSString};
 
+    use crate::instance::{from_system, Mode};
+
     extern "C" fn open_files(_this: &AnyObject, _sel: Sel, app: &NSApplication, files: &NSArray<NSString>) {
-        if let Ok(mut v) = OPENED.lock() {
-            for f in files.iter() {
-                v.push(std::path::PathBuf::from(f.to_string()));
-            }
-        }
+        from_system(Mode::Open, files.iter().map(|f| f.to_string().into()).collect());
         unsafe { app.replyToOpenOrPrint(NSApplicationDelegateReply::Success) };
     }
 
@@ -169,3 +183,56 @@ pub fn install_open_handler() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn install_open_handler() {}
+
+/// The entries of Finder's right-click menu are services, declared in the app's Info.plist. macOS calls
+/// `<message>:userData:error:` on the object given here. To be called once the app has started.
+#[cfg(target_os = "macos")]
+pub fn provide_services() {
+    use objc2::{
+        ffi::class_addMethod,
+        msg_send, msg_send_id,
+        rc::Retained,
+        runtime::{AnyObject, Imp, Sel},
+        sel,
+    };
+    use objc2_app_kit::{NSApplication, NSPasteboard};
+    use objc2_foundation::{MainThreadMarker, NSArray, NSString};
+
+    use crate::instance::{from_system, Mode};
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        fn NSUpdateDynamicServices();
+    }
+
+    fn take(mode: Mode, files: &NSPasteboard) {
+        let kind = NSString::from_str("NSFilenamesPboardType");
+        // SAFETY: a list of this type is an array of strings.
+        let list: Option<Retained<NSArray<NSString>>> = unsafe { msg_send_id![files, propertyListForType: &*kind] };
+        if let Some(l) = list.filter(|l| l.len() > 0) {
+            from_system(mode, l.iter().map(|f| f.to_string().into()).collect());
+        }
+    }
+    extern "C" fn open(_this: &AnyObject, _sel: Sel, files: &NSPasteboard, _data: *mut AnyObject, _error: *mut *mut AnyObject) {
+        take(Mode::Open, files);
+    }
+    extern "C" fn add(_this: &AnyObject, _sel: Sel, files: &NSPasteboard, _data: *mut AnyObject, _error: *mut *mut AnyObject) {
+        take(Mode::Add, files);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: winit's delegate lives as long as the app; the methods get the signature services have.
+    unsafe {
+        let Some(delegate) = app.delegate() else { return };
+        let target: Retained<AnyObject> = Retained::cast(delegate);
+        let cls = target.class() as *const _ as *mut _;
+        for (name, f) in [(sel!(openInMormiAmp:userData:error:), open as extern "C" fn(&AnyObject, Sel, &NSPasteboard, *mut AnyObject, *mut *mut AnyObject)), (sel!(addToMormiAmp:userData:error:), add)] {
+            let imp: Imp = std::mem::transmute(f);
+            class_addMethod(cls, name.as_ptr(), Some(imp), c"v@:@@^@".as_ptr());
+        }
+        let _: () = msg_send![&app, setServicesProvider: &*target];
+        // after an update the system learns about new entries
+        NSUpdateDynamicServices();
+    }
+}

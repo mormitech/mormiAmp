@@ -1657,6 +1657,7 @@ dependencies = [
  "symphonia",
  "unicode-normalization",
  "ureq",
+ "windows-sys 0.59.0",
  "winit",
  "winresource",
  "zip",
